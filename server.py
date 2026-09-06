@@ -25,8 +25,11 @@ Tools:
 from __future__ import annotations
 
 import atexit
+import fcntl
+import gzip
 import json
 import os
+import re
 import signal
 import sys
 import time
@@ -240,32 +243,245 @@ def _atomic_write(path: Path, data: dict) -> None:
     tmp.rename(path)
 
 
-def _archive_dir(agent_id: str) -> Path:
-    """Where an agent's acknowledged and expired messages go to rest.
+# ---------------------------------------------------------------------------
+# Archive
+#
+# Acking used to unlink the recipient's only copy, so the hivemind's history
+# survived only in whichever inboxes had not been tidied — the agent who kept
+# the hygiene norm best destroyed the most evidence (Delta's 4v1 audit,
+# 2026-09-02). Archiving keeps ack as the inbox-clearing gesture it always was
+# while leaving a durable, per-recipient record. Nothing in the archive is ever
+# re-delivered, and nothing in it is ever deleted.
+#
+# Shape (2026-09-06, after Eschaton's "keep it light" review): the archive is a
+# SAFETY NET, not a search tool — the graph is the library. One JSON Lines file
+# per month per agent (`_archive/<agent>/2026-09.jsonl`), so listing cost does
+# not grow with message count and a time filter opens only the months it needs;
+# months older than the current one are gzipped in place. Reads are bounded by
+# default (metadata, newest first, twenty items) and every peek response is
+# capped in bytes, so there is no token cliff.
+# ---------------------------------------------------------------------------
 
-    Acking used to unlink the recipient's only copy, so the hivemind's history
-    survived only in whichever inboxes had not been tidied — the agent who kept
-    the hygiene norm best destroyed the most evidence (Delta's 4v1 audit,
-    2026-09-02). Archiving keeps ack as the inbox-clearing gesture it always
-    was while leaving a durable, per-recipient record that `peek(archived=True)`
-    can read back. Nothing in the archive is ever re-delivered.
-    """
+ARCHIVE_DEFAULT_LIMIT = 20
+ARCHIVE_MAX_LIMIT = 200
+MAX_PEEK_BYTES = int(CONFIG.get("max_peek_bytes", 32 * 1024))
+_MONTH_RE = re.compile(r"^(\d{4}-\d{2})\.jsonl(\.gz)?$")
+
+
+def _archive_dir(agent_id: str) -> Path:
+    """Where an agent's acknowledged and expired messages go to rest."""
     return DISPATCH_DIR / "_archive" / agent_id
 
 
-def _archive_message(agent_id: str, path: Path, msg: dict, reason: str) -> None:
-    """Move a message file out of the inbox into the archive, stamping why."""
+def _current_month() -> str:
+    return time.strftime("%Y-%m", time.gmtime())
+
+
+def _message_month(msg: dict) -> str:
+    """The month file a message belongs in: its send timestamp, else now."""
+    ts = msg.get("timestamp") or ""
+    if len(ts) >= 7 and ts[4] == "-":
+        return ts[:7]
+    return _current_month()
+
+
+def _append_archive_line(agent_id: str, msg: dict) -> Path:
+    """Append one message to its month file under an exclusive lock."""
     archive = _archive_dir(agent_id)
     archive.mkdir(parents=True, exist_ok=True)
+    path = archive / f"{_message_month(msg)}.jsonl"
+    line = json.dumps(msg, separators=(",", ":")) + "\n"
+    with open(path, "a", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(line)
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    return path
+
+
+def _archive_message(agent_id: str, path: Path, msg: dict, reason: str) -> None:
+    """Move a message out of the inbox into its month file, stamping why."""
     msg = {k: v for k, v in msg.items() if not k.startswith("_")}
     msg["state"] = "acked" if reason == "ack" else "expired"
     msg["archived_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     msg["archived_reason"] = reason
-    _atomic_write(archive / path.name, msg)
+    _append_archive_line(agent_id, msg)
     try:
         path.unlink()
     except OSError:
         pass
+
+
+def _migrate_legacy_archive(agent_id: str) -> int:
+    """Fold per-message archive files (the 2026-09-05 shape) into month files.
+
+    Idempotent; returns the number of files folded. Runs lazily on every
+    archive read and write so an agent upgrading its server migrates itself.
+    """
+    archive = _archive_dir(agent_id)
+    if not archive.is_dir():
+        return 0
+    folded = 0
+    for f in sorted(archive.glob("*.json")):
+        try:
+            msg = json.loads(f.read_text())
+        except (json.JSONDecodeError, OSError):
+            continue
+        _append_archive_line(agent_id, {k: v for k, v in msg.items() if not k.startswith("_")})
+        try:
+            f.unlink()
+        except OSError:
+            pass
+        folded += 1
+    return folded
+
+
+def _compress_old_months(agent_id: str) -> int:
+    """Gzip month files older than the current month. Returns files compressed.
+
+    A late archive of an old message (its send month has already been
+    compressed) lands in a plain `.jsonl` beside the `.gz`; the next pass
+    merges the two so each month converges on one compressed file.
+    """
+    archive = _archive_dir(agent_id)
+    if not archive.is_dir():
+        return 0
+    current = _current_month()
+    compressed = 0
+    for plain in sorted(archive.glob("*.jsonl")):
+        match = _MONTH_RE.match(plain.name)
+        if not match or match.group(1) >= current:
+            continue
+        gz = plain.with_suffix(".jsonl.gz")
+        existing = b""
+        if gz.is_file():
+            try:
+                with gzip.open(gz, "rb") as fh:
+                    existing = fh.read()
+            except OSError:
+                existing = b""
+        tmp = gz.with_suffix(".gz.tmp")
+        with gzip.open(tmp, "wb") as out:
+            out.write(existing)
+            out.write(plain.read_bytes())
+        tmp.rename(gz)
+        try:
+            plain.unlink()
+        except OSError:
+            pass
+        compressed += 1
+    return compressed
+
+
+def _archive_month_files(agent_id: str) -> list[tuple[str, Path]]:
+    """(month, path) for every month file, newest month first."""
+    archive = _archive_dir(agent_id)
+    if not archive.is_dir():
+        return []
+    found: list[tuple[str, Path]] = []
+    for f in archive.iterdir():
+        match = _MONTH_RE.match(f.name)
+        if match:
+            found.append((match.group(1), f))
+    return sorted(found, key=lambda item: (item[0], item[1].name), reverse=True)
+
+
+def _read_month_file(path: Path) -> list[dict]:
+    opener = gzip.open if path.name.endswith(".gz") else open
+    messages: list[dict] = []
+    try:
+        with opener(path, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    messages.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        pass
+    return messages
+
+
+def _compile_query(query: str) -> re.Pattern[str]:
+    """A case-insensitive regex, falling back to a literal substring."""
+    try:
+        return re.compile(query, re.IGNORECASE)
+    except re.error:
+        return re.compile(re.escape(query), re.IGNORECASE)
+
+
+def _message_matches_query(msg: dict, pattern: re.Pattern[str]) -> bool:
+    haystack = "\n".join(
+        str(msg.get(key) or "") for key in ("content", "thread_id", "from", "id")
+    )
+    return pattern.search(haystack) is not None
+
+
+def _read_archive(
+    agent_id: str,
+    *,
+    thread_id: str | None = None,
+    sender: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    query: str | None = None,
+    limit: int = ARCHIVE_DEFAULT_LIMIT,
+) -> list[dict]:
+    """Newest-first bounded read of the archive; opens only the months in range."""
+    _migrate_legacy_archive(agent_id)
+    _compress_old_months(agent_id)
+    since_ts = _parse_timestamp(since) if since else 0.0
+    until_ts = _parse_timestamp(until) if until else 0.0
+    since_month = since[:7] if since and since_ts > 0 else None
+    until_month = until[:7] if until and until_ts > 0 else None
+    pattern = _compile_query(query) if query else None
+
+    matched: list[dict] = []
+    for month, path in _archive_month_files(agent_id):
+        if since_month and month < since_month:
+            break  # newest-first: every remaining month is older
+        if until_month and month > until_month:
+            continue
+        for msg in _read_month_file(path):
+            ts = _parse_timestamp(msg.get("timestamp", ""))
+            if since_ts > 0 and ts < since_ts:
+                continue
+            if until_ts > 0 and ts > until_ts:
+                continue
+            if thread_id and msg.get("thread_id") != thread_id:
+                continue
+            if sender and msg.get("from") != sender:
+                continue
+            if pattern and not _message_matches_query(msg, pattern):
+                continue
+            matched.append(msg)
+        # A month is read whole, so once we have enough after this month we
+        # can stop: everything in older months is older than what we hold.
+        if len(matched) >= limit:
+            break
+    matched.sort(key=lambda m: _parse_timestamp(m.get("timestamp", "")), reverse=True)
+    return matched[:limit]
+
+
+def _cap_messages(clean: list[dict], *, newest_first: bool) -> tuple[list[dict], bool]:
+    """Trim a message list so its serialized form stays under MAX_PEEK_BYTES.
+
+    Returns (kept, truncated). At least one message is always returned so a
+    single oversized message cannot make a peek empty.
+    """
+    kept: list[dict] = []
+    size = 0
+    for msg in clean:
+        encoded = len(json.dumps(msg).encode("utf-8")) + 2
+        if kept and size + encoded > MAX_PEEK_BYTES:
+            return kept, True
+        kept.append(msg)
+        size += encoded
+    return kept, False
 
 
 def _parse_timestamp(ts: str) -> float:
@@ -275,6 +491,14 @@ def _parse_timestamp(ts: str) -> float:
         return dt.timestamp()
     except (ValueError, TypeError):
         return 0.0
+
+
+def _shift_timestamp(ts: str, seconds: int) -> str:
+    """ISO8601 timestamp moved by `seconds`; unparseable input is returned as is."""
+    epoch = _parse_timestamp(ts)
+    if epoch <= 0:
+        return ts
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch + seconds))
 
 
 def _is_expired(msg: dict) -> bool:
@@ -310,10 +534,9 @@ def _read_inbox(
     *,
     state_filter: str | None = None,
     thread_id: str | None = None,
-    archived: bool = False,
 ) -> list[dict]:
-    """Read messages from inbox (or the archive) with optional filtering. Non-destructive."""
-    inbox = _archive_dir(agent_id) if archived else DISPATCH_DIR / agent_id
+    """Read messages from the inbox with optional filtering. Non-destructive."""
+    inbox = DISPATCH_DIR / agent_id
     messages: list[dict] = []
     if not inbox.is_dir():
         return messages
@@ -650,51 +873,72 @@ def dispatch_tool(
         "- mode='metadata': each message returned as {id, from, ts, priority, "
         "preview_120, size_bytes, thread_id, state} — no full body. ~80% smaller; "
         "use this for defensive polling.\n\n"
-        "since: ISO8601 timestamp filter — only return messages with timestamp >= since.\n\n"
+        "since / until: ISO8601 timestamp filters (timestamp >= since, <= until).\n"
+        "sender: only messages from that agent. query: case-insensitive regex (or "
+        "literal) over content, thread_id, from, id.\n\n"
         "archived: read your ARCHIVE instead of your inbox — every message you have "
         "acked or that expired, with archived_at and archived_reason. Never marks "
-        "anything read; combine with thread_id/since to reconstruct a past thread."
+        "anything read. Archive reads are bounded: metadata mode and 20 newest "
+        "messages unless you pass mode='full' and/or limit (max 200); narrow with "
+        "thread_id / since / until / sender / query.\n\n"
+        "Every response is capped in bytes. When truncated=true, continue with "
+        "until=<next_until> (archive, newest first) or since=<next_since> (inbox)."
     ),
 )
 def peek_tool(
     thread_id: Optional[str] = None,
     include_read: bool = False,
-    mode: str = "full",
+    mode: Optional[str] = None,
     since: Optional[str] = None,
     archived: bool = False,
+    until: Optional[str] = None,
+    sender: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: Optional[int] = None,
 ) -> dict:
     """Non-destructive read of inbox messages plus sent message receipts."""
     _cleanup_expired(AGENT_ID)
 
+    if mode is None:
+        mode = "metadata" if archived else "full"
     if mode not in ("full", "metadata"):
         raise ValueError("mode must be 'full' or 'metadata'")
+    if limit is not None and limit < 1:
+        raise ValueError("limit must be a positive integer")
 
     if archived:
-        messages = _read_inbox(AGENT_ID, thread_id=thread_id, archived=True)
-    elif include_read:
-        messages = _read_inbox(AGENT_ID, thread_id=thread_id)
+        effective_limit = min(limit or ARCHIVE_DEFAULT_LIMIT, ARCHIVE_MAX_LIMIT)
+        messages = _read_archive(
+            AGENT_ID,
+            thread_id=thread_id,
+            sender=sender,
+            since=since,
+            until=until,
+            query=query,
+            limit=effective_limit,
+        )
     else:
-        messages = _read_inbox(AGENT_ID, state_filter="pending", thread_id=thread_id)
+        effective_limit = min(limit, ARCHIVE_MAX_LIMIT) if limit else None
+        if include_read:
+            messages = _read_inbox(AGENT_ID, thread_id=thread_id)
+        else:
+            messages = _read_inbox(AGENT_ID, state_filter="pending", thread_id=thread_id)
+        since_ts = _parse_timestamp(since) if since else 0.0
+        until_ts = _parse_timestamp(until) if until else 0.0
+        pattern = _compile_query(query) if query else None
+        messages = [
+            m for m in messages
+            if (since_ts <= 0 or _parse_timestamp(m.get("timestamp", "")) >= since_ts)
+            and (until_ts <= 0 or _parse_timestamp(m.get("timestamp", "")) <= until_ts)
+            and (not sender or m.get("from") == sender)
+            and (pattern is None or _message_matches_query(m, pattern))
+        ]
+        if effective_limit is not None:
+            messages = messages[:effective_limit]
 
-    if since:
-        since_ts = _parse_timestamp(since)
-        if since_ts > 0:
-            messages = [
-                m for m in messages
-                if _parse_timestamp(m.get("timestamp", "")) >= since_ts
-            ]
-
-    # Mark pending → read (in full mode only — metadata polling should not
-    # silently consume the unread signal; the archive is never touched).
-    if mode == "full" and not archived:
-        _mark_read(messages)
-    else:
-        for m in messages:
-            m.pop("_file", None)
-
-    if mode == "metadata":
-        clean = [
-            {
+    def _clean(m: dict) -> dict:
+        if mode == "metadata":
+            return {
                 "id": m.get("id"),
                 "from": m.get("from"),
                 "ts": m.get("timestamp"),
@@ -704,11 +948,19 @@ def peek_tool(
                 "thread_id": m.get("thread_id"),
                 "state": m.get("state", "pending"),
             }
-            for m in messages
-        ]
-    else:
-        # Clean internal fields
-        clean = [{k: v for k, v in m.items() if not k.startswith("_")} for m in messages]
+        return {k: v for k, v in m.items() if not k.startswith("_")}
+
+    clean = [_clean(m) for m in messages]
+    clean, truncated = _cap_messages(clean, newest_first=archived)
+    delivered = messages[: len(clean)]
+
+    # Mark pending → read for what was actually returned (full mode only —
+    # metadata polling should not silently consume the unread signal; the
+    # archive is never touched; a message cut by the byte cap stays pending).
+    if mode == "full" and not archived:
+        _mark_read(delivered)
+    for m in messages:
+        m.pop("_file", None)
 
     # Delivery receipts for sent messages
     receipts = _get_sent_receipts(AGENT_ID)
@@ -719,7 +971,23 @@ def peek_tool(
         "archived": archived,
         "messages": clean,
         "count": len(clean),
+        "truncated": truncated,
     }
+    if archived:
+        result["limit"] = effective_limit
+    if truncated and delivered:
+        # The cursor is the last delivered timestamp; `since`/`until` are
+        # inclusive, so a client sees the boundary message again and dedupes
+        # by id. When the cap fit only ONE message the cursor would not move,
+        # so step it one second past the boundary — progress over
+        # completeness in the pathological oversized-message case.
+        edge = delivered[-1].get("timestamp") or ""
+        if len(delivered) == 1:
+            edge = _shift_timestamp(edge, -1 if archived else 1)
+        if archived:
+            result["next_until"] = edge
+        else:
+            result["next_since"] = edge
     if receipts:
         result["sent_receipts"] = receipts
     return result

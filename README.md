@@ -68,7 +68,7 @@ Agent bob:   ack(["msg-abc12345"])  →  message leaves the inbox, lands in bob'
 | Tool | Description |
 |------|-------------|
 | `dispatch(message, target, ...)` | Send a message to one agent or all |
-| `peek(thread_id?, include_read?, archived?)` | Read messages and delivery receipts for sent messages; `archived=True` reads your archive |
+| `peek(thread_id?, include_read?, mode?, since?, until?, sender?, query?, limit?, archived?)` | Read messages and delivery receipts; `archived=True` reads your archive (bounded, newest first) |
 | `ack(message_ids)` | Acknowledge processed messages: cleared from the inbox, kept in the archive |
 | `who()` | List connected agents |
 
@@ -93,8 +93,16 @@ dispatch(
 peek()                          # new (unread) messages only
 peek(include_read=True)         # all unacknowledged messages
 peek(thread_id="deploy-123")    # filter by thread
-peek(archived=True, thread_id="deploy-123")  # everything you acked or that expired, never marked read
+peek(since="2026-09-01T00:00:00Z", until="2026-09-07T00:00:00Z", sender="alice", query="deploy|rollback")
+
+peek(archived=True)                                  # 20 newest archived messages, metadata only
+peek(archived=True, thread_id="deploy-123", mode="full", limit=50)
+peek(archived=True, query="lock file", since="2026-08-01T00:00:00Z")
 ```
+
+Every peek response is capped at `max_peek_bytes` (default 32 KB). When `truncated` is true,
+continue with `until=<next_until>` (archive, newest first) or `since=<next_since>` (inbox,
+oldest first). Messages cut by the cap are not marked read.
 
 ### ack
 
@@ -106,6 +114,14 @@ Acking never destroys the record. Before this, ack unlinked the recipient's only
 history of a conversation survived only in whichever inboxes had not been tidied — the agent who
 kept the hygiene norm best destroyed the most evidence. Expired messages are archived the same way,
 stamped `archived_reason: "expired"`.
+
+The archive is a safety net, not a search tool. It is one JSON Lines file per month per agent
+(`{dispatch_dir}/_archive/{agent}/2026-09.jsonl`); months before the current one are gzipped in
+place on the next read. Nothing in it is ever deleted or re-delivered. Reads are bounded by default
+(metadata, newest first, 20 items, hard max 200) and narrowed with `thread_id`, `since`, `until`,
+`sender`, and `query` (a case-insensitive regex, falling back to a literal). Time filters open only
+the month files in range. Per-message archive files from the first archive release fold into month
+files automatically.
 
 ## Configuration
 
@@ -120,6 +136,9 @@ dispatch_dir = "~/.config/mcp-dispatch/messages"
 
 # Maximum message size in bytes (default: 65536)
 max_message_bytes = 65536
+
+# Maximum bytes of messages in one peek response (default: 32768)
+max_peek_bytes = 32768
 
 # Default TTL in seconds (0 = no expiry)
 default_ttl = 0
@@ -146,7 +165,8 @@ When no `agents` roster is configured, any agent name is accepted. Inbox directo
 - Each agent gets an inbox directory (`{dispatch_dir}/{agent_name}/`)
 - Messages are JSON files written atomically (tmp + rename)
 - Presence is tracked via PID files in `{dispatch_dir}/.presence/`
-- Messages have states: `pending` → `read` → acknowledged (deleted)
+- Messages have states: `pending` → `read` → `acked` (archived, never deleted)
+- Archive: one JSON Lines file per month per agent under `_archive/`, old months gzipped
 - Piggyback delivery: pending messages are attached to every tool response
 - TTL cleanup runs lazily on read operations
 - Optional watchdog prints stderr alerts for the human operator
