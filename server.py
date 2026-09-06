@@ -240,6 +240,34 @@ def _atomic_write(path: Path, data: dict) -> None:
     tmp.rename(path)
 
 
+def _archive_dir(agent_id: str) -> Path:
+    """Where an agent's acknowledged and expired messages go to rest.
+
+    Acking used to unlink the recipient's only copy, so the hivemind's history
+    survived only in whichever inboxes had not been tidied — the agent who kept
+    the hygiene norm best destroyed the most evidence (Delta's 4v1 audit,
+    2026-09-02). Archiving keeps ack as the inbox-clearing gesture it always
+    was while leaving a durable, per-recipient record that `peek(archived=True)`
+    can read back. Nothing in the archive is ever re-delivered.
+    """
+    return DISPATCH_DIR / "_archive" / agent_id
+
+
+def _archive_message(agent_id: str, path: Path, msg: dict, reason: str) -> None:
+    """Move a message file out of the inbox into the archive, stamping why."""
+    archive = _archive_dir(agent_id)
+    archive.mkdir(parents=True, exist_ok=True)
+    msg = {k: v for k, v in msg.items() if not k.startswith("_")}
+    msg["state"] = "acked" if reason == "ack" else "expired"
+    msg["archived_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    msg["archived_reason"] = reason
+    _atomic_write(archive / path.name, msg)
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
 def _parse_timestamp(ts: str) -> float:
     """Parse ISO 8601 timestamp to epoch seconds."""
     try:
@@ -263,24 +291,32 @@ def _is_expired(msg: dict) -> bool:
 
 
 def _cleanup_expired(agent_id: str) -> int:
-    """Remove expired messages from an agent's inbox. Returns count removed."""
+    """Archive expired messages out of an agent's inbox. Returns count moved."""
     inbox = DISPATCH_DIR / agent_id
     removed = 0
     for f in inbox.glob("*.json"):
         try:
             msg = json.loads(f.read_text())
             if _is_expired(msg):
-                f.unlink()
+                _archive_message(agent_id, f, msg, "expired")
                 removed += 1
         except (json.JSONDecodeError, OSError):
             pass
     return removed
 
 
-def _read_inbox(agent_id: str, *, state_filter: str | None = None, thread_id: str | None = None) -> list[dict]:
-    """Read messages from inbox with optional filtering. Non-destructive."""
-    inbox = DISPATCH_DIR / agent_id
+def _read_inbox(
+    agent_id: str,
+    *,
+    state_filter: str | None = None,
+    thread_id: str | None = None,
+    archived: bool = False,
+) -> list[dict]:
+    """Read messages from inbox (or the archive) with optional filtering. Non-destructive."""
+    inbox = _archive_dir(agent_id) if archived else DISPATCH_DIR / agent_id
     messages: list[dict] = []
+    if not inbox.is_dir():
+        return messages
     for f in sorted(inbox.glob("*.json")):
         try:
             msg = json.loads(f.read_text())
@@ -614,7 +650,10 @@ def dispatch_tool(
         "- mode='metadata': each message returned as {id, from, ts, priority, "
         "preview_120, size_bytes, thread_id, state} — no full body. ~80% smaller; "
         "use this for defensive polling.\n\n"
-        "since: ISO8601 timestamp filter — only return messages with timestamp >= since."
+        "since: ISO8601 timestamp filter — only return messages with timestamp >= since.\n\n"
+        "archived: read your ARCHIVE instead of your inbox — every message you have "
+        "acked or that expired, with archived_at and archived_reason. Never marks "
+        "anything read; combine with thread_id/since to reconstruct a past thread."
     ),
 )
 def peek_tool(
@@ -622,6 +661,7 @@ def peek_tool(
     include_read: bool = False,
     mode: str = "full",
     since: Optional[str] = None,
+    archived: bool = False,
 ) -> dict:
     """Non-destructive read of inbox messages plus sent message receipts."""
     _cleanup_expired(AGENT_ID)
@@ -629,7 +669,9 @@ def peek_tool(
     if mode not in ("full", "metadata"):
         raise ValueError("mode must be 'full' or 'metadata'")
 
-    if include_read:
+    if archived:
+        messages = _read_inbox(AGENT_ID, thread_id=thread_id, archived=True)
+    elif include_read:
         messages = _read_inbox(AGENT_ID, thread_id=thread_id)
     else:
         messages = _read_inbox(AGENT_ID, state_filter="pending", thread_id=thread_id)
@@ -643,9 +685,12 @@ def peek_tool(
             ]
 
     # Mark pending → read (in full mode only — metadata polling should not
-    # silently consume the unread signal).
-    if mode == "full":
+    # silently consume the unread signal; the archive is never touched).
+    if mode == "full" and not archived:
         _mark_read(messages)
+    else:
+        for m in messages:
+            m.pop("_file", None)
 
     if mode == "metadata":
         clean = [
@@ -671,6 +716,7 @@ def peek_tool(
     result = {
         "agent_id": AGENT_ID,
         "mode": mode,
+        "archived": archived,
         "messages": clean,
         "count": len(clean),
     }
@@ -682,15 +728,16 @@ def peek_tool(
 @mcp.tool(
     name="ack",
     description=(
-        "Acknowledge and delete messages by their IDs. "
-        "This is the only way to permanently remove messages from your inbox "
-        "(besides TTL expiry). Pass a list of message IDs to acknowledge."
+        "Acknowledge messages by their IDs: they leave your inbox for good and "
+        "move to your archive (readable with peek(archived=True)). This is the "
+        "only way to clear a message from your inbox besides TTL expiry, which "
+        "archives too. Pass a list of message IDs to acknowledge."
     ),
 )
 def ack_tool(
     message_ids: list[str],
 ) -> dict:
-    """Acknowledge and delete messages."""
+    """Acknowledge messages: clear from inbox, keep in archive."""
     inbox = DISPATCH_DIR / AGENT_ID
     acked = 0
     not_found = []
@@ -701,7 +748,7 @@ def ack_tool(
             try:
                 msg = json.loads(f.read_text())
                 if msg.get("id") == msg_id:
-                    f.unlink()
+                    _archive_message(AGENT_ID, f, msg, "ack")
                     acked += 1
                     found = True
                     break
@@ -713,6 +760,7 @@ def ack_tool(
     result = {
         "agent_id": AGENT_ID,
         "acked": acked,
+        "archived_to": str(_archive_dir(AGENT_ID)),
         "not_found": not_found if not_found else None,
     }
     return _with_pending(result)

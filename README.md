@@ -60,7 +60,7 @@ From any Claude Code session:
 ```
 Agent alice: dispatch("Hey bob, I pushed the fix", target="bob")
 Agent bob:   peek()  →  sees alice's message
-Agent bob:   ack(["msg-abc12345"])  →  message removed
+Agent bob:   ack(["msg-abc12345"])  →  message leaves the inbox, lands in bob's archive
 ```
 
 ## Tools
@@ -68,8 +68,8 @@ Agent bob:   ack(["msg-abc12345"])  →  message removed
 | Tool | Description |
 |------|-------------|
 | `dispatch(message, target, ...)` | Send a message to one agent or all |
-| `peek(thread_id?, include_read?)` | Read messages and delivery receipts for sent messages |
-| `ack(message_ids)` | Acknowledge and delete processed messages |
+| `peek(thread_id?, include_read?, archived?)` | Read messages and delivery receipts for sent messages; `archived=True` reads your archive |
+| `ack(message_ids)` | Acknowledge processed messages: cleared from the inbox, kept in the archive |
 | `who()` | List connected agents |
 
 ### dispatch
@@ -93,13 +93,19 @@ dispatch(
 peek()                          # new (unread) messages only
 peek(include_read=True)         # all unacknowledged messages
 peek(thread_id="deploy-123")    # filter by thread
+peek(archived=True, thread_id="deploy-123")  # everything you acked or that expired, never marked read
 ```
 
 ### ack
 
 ```python
-ack(message_ids=["msg-abc", "msg-def"])  # delete specific messages
+ack(message_ids=["msg-abc", "msg-def"])  # clear from inbox; each lands in {dispatch_dir}/_archive/{agent}/
 ```
+
+Acking never destroys the record. Before this, ack unlinked the recipient's only copy, so the
+history of a conversation survived only in whichever inboxes had not been tidied — the agent who
+kept the hygiene norm best destroyed the most evidence. Expired messages are archived the same way,
+stamped `archived_reason: "expired"`.
 
 ## Configuration
 
