@@ -141,6 +141,106 @@ def _setup_dirs() -> None:
         (DISPATCH_DIR / aid).mkdir(exist_ok=True)
 
 
+SESSION_ID = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+CLAUDE_SESSIONS_DIR = Path(
+    os.environ.get("MCP_DISPATCH_CLAUDE_SESSIONS", "~/.claude/sessions")
+).expanduser()
+
+
+def _write_presence(pf: Path, agent_id: str) -> None:
+    pf.write_text(
+        json.dumps(
+            {
+                "agent_id": agent_id,
+                "pid": os.getpid(),
+                "session_id": SESSION_ID or None,
+                "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        )
+    )
+
+
+def _claude_session_record(session_id: str, wait: float = 0.0) -> dict | None:
+    """The Claude Code session file (~/.claude/sessions/<pid>.json) for a session id.
+
+    Written by claude at startup, slightly after it spawns its MCP servers, so a
+    fresh server may need to wait a moment for its own record.
+    """
+    if not session_id:
+        return None
+    deadline = time.time() + wait
+    while True:
+        for path in CLAUDE_SESSIONS_DIR.glob("*.json"):
+            try:
+                meta = json.loads(path.read_text())
+            except (json.JSONDecodeError, OSError):
+                continue
+            if meta.get("sessionId") == session_id:
+                return meta
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.25)
+
+
+def _session_is_anonymous(meta: dict | None) -> bool:
+    """A session with no record, a daemon spare, or only a derived name has no
+    standing to hold an agent id — it is a copy, not an agent."""
+    if meta is None:
+        return True
+    if meta.get("spare"):
+        return True
+    return meta.get("nameSource") not in ("user", "peer")
+
+
+def _arbitrate_claim(agent_id: str, holder: dict) -> None:
+    """Decide whether this process may take `agent_id` from a live holder.
+
+    Claude Code's daemon forks a session when it is backgrounded or parked, and
+    every copy (the job, a duplicate, a nameless spare) inherits the parent's
+    SOPHIA_AGENT_ID and launches its own dispatch server. Before 2026-09-07 each
+    one silently took over; four servers claimed beta at once.
+
+    Rules:
+      - same session id as the holder → a restart of our own server; take over.
+      - we are anonymous (no session record, a spare, or only a derived name)
+        → refuse; a copy must not answer to an agent's name.
+      - the holder's session is parked or a spare → take over (it is dormant).
+      - both are named, live sessions → take over with a loud warning; the
+        human decides which copy to stop (`claude agents`).
+    """
+    holder_sid = holder.get("session_id") or ""
+    holder_pid = holder.get("pid")
+    if SESSION_ID and holder_sid == SESSION_ID:
+        return
+    mine = _claude_session_record(SESSION_ID, wait=3.0)
+    if _session_is_anonymous(mine):
+        why = "no session record" if mine is None else (
+            "a daemon spare" if mine.get("spare") else f"nameSource={mine.get('nameSource')!r}"
+        )
+        raise RuntimeError(
+            f"[dispatch] refusing to claim '{agent_id}': it is held by live PID {holder_pid}"
+            f" (session {holder_sid[:8] or '?'}), and this session"
+            f" ({SESSION_ID[:8] or '?'}) is anonymous ({why}). A forked or spare"
+            " session does not get an agent's name. Stop it with `claude agents`,"
+            " or resume the real session interactively."
+        )
+    theirs = _claude_session_record(holder_sid)
+    if theirs is None or theirs.get("parkedJobId") or theirs.get("spare"):
+        print(
+            f"[dispatch] {agent_id} held by PID {holder_pid} (session {holder_sid[:8] or '?'},"
+            f" {'no record' if theirs is None else 'parked/spare'}); taking over as"
+            f" {mine.get('name')!r}",
+            file=sys.stderr,
+        )
+        return
+    print(
+        f"[dispatch] WARNING: {agent_id} is held by live PID {holder_pid} (session"
+        f" {holder_sid[:8]}, {theirs.get('name')!r}); taking over as {mine.get('name')!r}."
+        " Two live sessions now answer to this name — stop one with `claude agents`.",
+        file=sys.stderr,
+    )
+
+
 def _claim_id() -> str:
     """Claim an agent ID.
 
@@ -167,26 +267,18 @@ def _claim_id() -> str:
 
         # Check if slot is held by a different live process
         pf = presence_dir / f"{explicit}.json"
+        holder = None
         if pf.exists():
             try:
                 data = json.loads(pf.read_text())
                 other_pid = data.get("pid", -1)
                 if other_pid != os.getpid() and _pid_alive(other_pid):
-                    print(
-                        f"[dispatch] WARNING: {explicit} claimed by PID {other_pid}, taking over",
-                        file=sys.stderr,
-                    )
+                    holder = data
             except (json.JSONDecodeError, KeyError, OSError):
                 pass
-        pf.write_text(
-            json.dumps(
-                {
-                    "agent_id": explicit,
-                    "pid": os.getpid(),
-                    "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }
-            )
-        )
+        if holder is not None:
+            _arbitrate_claim(explicit, holder)
+        _write_presence(pf, explicit)
         return explicit
 
     if DYNAMIC_MODE:
@@ -206,15 +298,7 @@ def _claim_id() -> str:
             except (json.JSONDecodeError, KeyError, OSError):
                 pass
 
-        pf.write_text(
-            json.dumps(
-                {
-                    "agent_id": aid,
-                    "pid": os.getpid(),
-                    "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }
-            )
-        )
+        _write_presence(pf, aid)
         return aid
 
     raise RuntimeError(
@@ -224,10 +308,19 @@ def _claim_id() -> str:
 
 
 def _release_id(agent_id: str) -> None:
+    """Drop our presence file — only if it is still ours.
+
+    A departing duplicate (a daemon fork, a spare) must not unlink the file
+    that names the live holder; that left beta with no presence at all while
+    two beta servers ran (2026-09-07).
+    """
     pf = DISPATCH_DIR / ".presence" / f"{agent_id}.json"
     try:
+        data = json.loads(pf.read_text())
+        if data.get("pid") != os.getpid():
+            return
         pf.unlink(missing_ok=True)
-    except OSError:
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
         pass
 
 
