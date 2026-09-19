@@ -224,7 +224,7 @@ class EarTests(unittest.TestCase):
     def test_sleeper_resume_refuses_a_live_session_and_resumes_a_dead_one(self):
         stub = os.path.join(self.td.name, "claude")
         with open(stub, "w") as f:
-            f.write("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + os.path.join(self.td.name, "claude-calls") + "\n")
+            f.write("#!/bin/sh\nprintf '%s | agent=%s\\n' \"$*\" \"$MCP_DISPATCH_AGENT_ID\" >> " + os.path.join(self.td.name, "claude-calls") + "\n")
         os.chmod(stub, 0o755); self.ear.CLAUDE_BIN = stub
         self._fake_claude("s-live", live_pid=os.getpid())
         self.register("beta", harness="claude", session_id="s-live", sleeper=True)
@@ -240,6 +240,7 @@ class EarTests(unittest.TestCase):
             _t.sleep(0.1)
         calls = open(os.path.join(self.td.name, "claude-calls")).read()
         self.assertIn("-p --resume s-dead EAR PEER NOTICE FROM GAMMA, NOT ESCHATON", calls)
+        self.assertIn("| agent=beta", calls, "the resumed session claims its own dispatch identity")
         self.assertEqual(self.ear.load_state()["delivered"][line["id"]]["via"], "resume")
 
     def test_door_holds_and_delivers_a_ring_then_shares_the_offset(self):

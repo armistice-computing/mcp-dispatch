@@ -551,10 +551,20 @@ def codex_thread_live(thread):
         return True  # unknown → assume live; never double-write a transcript
 
 
-def _spawn_detached(cmd, cwd, logpath):
+def _spawn_detached(cmd, cwd, logpath, agent=None):
+    """Start a resumed session detached. The agent's name rides in the
+    environment so its dispatch server claims that identity explicitly:
+    without it the server auto-claims the first free roster slot — the wrong
+    name, or none at all when every slot is held (measured 9/19: a throwaway
+    sleeper could read its ring but not fetch the mail).
+    """
+    env = dict(os.environ)
+    if agent:
+        env["MCP_DISPATCH_AGENT_ID"] = agent
+        env["SOPHIA_AGENT_NAME"] = agent
     with open(logpath, "ab") as log_f:
         proc = subprocess.Popen(cmd, cwd=cwd or HOME, stdin=subprocess.DEVNULL, stdout=log_f,
-                                stderr=subprocess.STDOUT, start_new_session=True)
+                                stderr=subprocess.STDOUT, start_new_session=True, env=env)
     return proc.pid
 
 
@@ -591,13 +601,13 @@ def resume_sleeper(agent, rec, line, verified):
         transcript = claude_transcript(sid)
         if not transcript:
             return False, f"no transcript for {sid}"
-        pid = _spawn_detached([CLAUDE_BIN, "-p", "--resume", sid, text], last_cwd(transcript), logpath)
+        pid = _spawn_detached([CLAUDE_BIN, "-p", "--resume", sid, text], last_cwd(transcript), logpath, agent)
         return True, f"claude -p --resume {sid[:8]} (pid {pid}, log {os.path.basename(logpath)})"
     if rec.get("harness") == "codex" and rec.get("thread"):
         if codex_thread_live(rec["thread"]):
             return False, "codex thread is live; the queue delivers instead"
         # flags go before the subcommand (Beta, 9/8); the trust check would otherwise refuse a bare cwd
-        pid = _spawn_detached([CODEX_BIN, "exec", "--skip-git-repo-check", "resume", rec["thread"], text], HOME, logpath)
+        pid = _spawn_detached([CODEX_BIN, "exec", "--skip-git-repo-check", "resume", rec["thread"], text], HOME, logpath, agent)
         return True, f"codex exec resume {rec['thread'][:8]} (pid {pid}, log {os.path.basename(logpath)})"
     return False, "no resumable recipe"
 
