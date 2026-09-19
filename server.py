@@ -24,6 +24,7 @@ Tools:
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import fcntl
 import gzip
@@ -38,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 
 # tomllib is stdlib in 3.11+
 try:
@@ -1042,6 +1043,120 @@ def ring_tool(message_id: str, priority: str = "knock") -> dict:
     result = {"rung": True, "message_id": message_id, "rings": rings}
     if note:
         result["note"] = note
+    return _with_pending(result)
+
+
+LISTEN_MAX_S = 3600
+LISTEN_POLL_S = 1.0
+PROGRESS_EVERY_S = 15.0
+
+
+async def _wait_at_the_door(deadline: float, ctx: Optional[Context], *, ring_from: int,
+                            typed_since_ts: float, stop_on: str) -> dict:
+    """Block until a ring lands for this agent, new mail arrives, the human
+    types in this session's terminal, or the deadline passes. Zero tokens
+    while waiting: the caller is inside a tool call. Progress notifications
+    keep the MCP connection alive across long waits."""
+    ear = _ear_module()
+    started = time.time()
+    typed_offset = ear.transcript_end(SESSION_ID)  # only what is typed from now on
+    last_progress = started
+    inbox_floor = _count_inbox_against_floor(AGENT_ID, 0.0)[2]
+    result: dict = {"waited_s": 0, "rings": [], "typed": [], "new_mail": 0, "reason": "timeout"}
+    while True:
+        now = time.time()
+        rings = [(line, ok) for _pos, line, ok in ear.read_rings(AGENT_ID, ring_from)]
+        typed, typed_offset = ear.typed_since(SESSION_ID, typed_since_ts, typed_offset)
+        _unread, new_mail, _floor = _count_inbox_against_floor(AGENT_ID, inbox_floor)
+        if rings:
+            result["reason"] = "ring"
+        elif typed:
+            result["reason"] = "typed"
+        elif new_mail and stop_on == "any":
+            result["reason"] = "mail"
+        if result["reason"] != "timeout" or now >= deadline:
+            result["waited_s"] = round(now - started, 1)
+            result["rings"] = [{**{k: v for k, v in line.items() if k != "sig"}, "verified": ok} for line, ok in rings]
+            result["typed"] = typed
+            result["new_mail"] = new_mail
+            return result
+        if ctx is not None and now - last_progress >= PROGRESS_EVERY_S:
+            last_progress = now
+            try:
+                await ctx.report_progress(now - started, deadline - started)
+            except Exception:
+                pass
+        await asyncio.sleep(LISTEN_POLL_S)
+
+
+@mcp.tool(
+    name="listen",
+    description=(
+        "Wait at the door (the Ear). Blocks — inside this tool call, so at zero tokens — "
+        "until a ring lands for you, new dispatch mail arrives, Eschaton types in your "
+        "terminal, or timeout_s passes (max 3600). Returns what ended the wait. Use it "
+        "instead of polling peek() in a loop, and instead of ending your turn when you "
+        "are waiting on a peer: a sentry that costs nothing while it waits."
+    ),
+)
+async def listen_tool(timeout_s: int = 600, ctx: Context = None) -> dict:
+    """Long-poll for rings, mail, or the human."""
+    timeout_s = max(1, min(int(timeout_s), LISTEN_MAX_S))
+    ear = _ear_module()
+    out = await _wait_at_the_door(time.time() + timeout_s, ctx, ring_from=ear.ring_file_end(AGENT_ID),
+                                  typed_since_ts=time.time(), stop_on="any")
+    return _with_pending(out)
+
+
+@mcp.tool(
+    name="ask",
+    description=(
+        "Ask Eschaton a question with a timed default — the honest form of 'starting "
+        "unless you say otherwise'. Posts a macOS notification with a reply field, then "
+        "waits (zero tokens) up to `minutes` for her answer: typed in the notification, "
+        "or typed in your own terminal (returned in `typed`, and it also arrives as her "
+        "next message). At the deadline the default applies and you proceed. Name the "
+        "default plainly; keep the question short; one question per ask."
+    ),
+)
+async def ask_tool(question: str, default: str, minutes: int = 10, ref: Optional[str] = None,
+                   ctx: Context = None) -> dict:
+    """Post a question on Eschaton's bus and wait for the answer or the deadline."""
+    ear = _ear_module()
+    rec = ear.ask(AGENT_ID, question, default, minutes, ref)
+    deadline = float(rec["deadline"])
+    started = time.time()
+    typed_offset = ear.transcript_end(SESSION_ID)
+    last_progress = started
+    answer = None
+    typed_all: list[str] = []
+    while True:
+        now = time.time()
+        answer = ear.read_answer(rec["id"])
+        typed, typed_offset = ear.typed_since(SESSION_ID, started, typed_offset)
+        typed_all += typed
+        if answer is None and typed_all:
+            answer = ear.write_answer(rec["id"], typed_all[-1], "terminal")
+        if answer is not None or now >= deadline:
+            break
+        if ctx is not None and now - last_progress >= PROGRESS_EVERY_S:
+            last_progress = now
+            try:
+                await ctx.report_progress(now - started, deadline - started)
+            except Exception:
+                pass
+        await asyncio.sleep(LISTEN_POLL_S)
+    result = {
+        "id": rec["id"],
+        "question": rec["body"],
+        "default": rec["default"],
+        "answered": answer is not None,
+        "answer": answer["answer"] if answer else rec["default"],
+        "source": answer["source"] if answer else "default",
+        "default_applied": answer is None,
+        "waited_s": round(time.time() - started, 1),
+        "typed": typed_all,
+    }
     return _with_pending(result)
 
 

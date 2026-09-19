@@ -17,7 +17,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 UID_="$(id -u)"
 
 mkdir -p "$BIN" "$AGENTS"
-for f in ear.py escalation.py ring-deliver.py; do
+for f in ear.py escalation.py ring-deliver.py ring-door.py ring_deliver_scope.py; do
   install -m 0755 "$HERE/$f" "$BIN/$f"
 done
 for plist in ai.sophia.ear.plist ai.sophia.escalation.plist; do

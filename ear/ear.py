@@ -28,6 +28,17 @@ Two tiers, which are delivery methods, not urgency labels:
 Alarms are not a tier. alarm(frm, message) is Eschaton's own channel: its own
 message, written straight to ~/.sophia/escalation/ for the escalation daemon
 (own process, own trust root; the Ear daemon is not in that path).
+ask(frm, question, default, minutes) rides the same bus with a reply field;
+her answer lands in answers/<id>.json, or the default applies at the deadline.
+
+Registry fields (registry/<agent>.json, the agent's own word):
+  harness      "claude" | "codex"
+  session_id   Claude session id      thread   Codex thread id
+  sleeper      true → a wake may RESUME the session when no live process holds
+               it (claude -p --resume / codex exec resume); spends the
+               subscription, so opt-in only
+  door_seconds N → the Stop hook holds the session at the edge of idle for N s
+               listening for rings (ring-door.py); 0/absent = no door
 
 Run:  python3 ear/ear.py daemon
       python3 ear/ear.py ring --to epsilon --from gamma --priority wake --ref msg-x "preview"
@@ -63,13 +74,19 @@ PRIORITIES = ("whisper", "knock", "wake")
 BODY_MAX = 280
 ALARM_MAX = 500
 PREVIEW_CHARS = 120
+ASK_MAX_MINUTES = 240
+ANSWERS = os.path.join(ROOT, "answers")
+SLEEPERS = os.path.join(ROOT, "sleepers")
+CLAUDE_SESSIONS = os.environ.get("EAR_CLAUDE_SESSIONS") or os.path.join(HOME, ".claude", "sessions")
+CLAUDE_PROJECTS = os.environ.get("EAR_CLAUDE_PROJECTS") or os.path.join(HOME, ".claude", "projects")
+CLAUDE_BIN = os.environ.get("EAR_CLAUDE_BIN") or os.path.join(HOME, ".local", "bin", "claude")
 DELIVERED_KEEP = 500
 POLL_S = 0.5
 HUMAN = "ESCHATON"  # the one voice a ring must never pass for
 
 
 def ensure_dirs():
-    for d in (ROOT, RINGS, REGISTRY, DELIVERED, ESCALATION):
+    for d in (ROOT, RINGS, REGISTRY, DELIVERED, ESCALATION, ANSWERS, SLEEPERS):
         os.makedirs(d, exist_ok=True)
 
 
@@ -160,6 +177,113 @@ def alarm(frm, message, ref=None):
     with open(path, "w") as f:
         json.dump(rec, f)
     return rec
+
+
+def ask(frm, question, default, minutes, ref=None):
+    """A question for Eschaton with a timed default (her idea, 2026-09-11: the
+    honest form of "starting unless you say otherwise" names the default,
+    names the window, and proceeds). Posted on the escalation bus with a reply
+    field; the answer file is written by the escalation daemon (notification
+    reply) or found by the asker (typed in its own terminal)."""
+    frm = _name(frm)
+    q = clean_body(question)[:ALARM_MAX]
+    d = clean_body(default)[:200]
+    if not q or not d:
+        raise ValueError("ask needs a question and a default")
+    minutes = max(1, min(int(minutes), ASK_MAX_MINUTES))
+    ensure_dirs()
+    rec = {"id": secrets.token_hex(6), "to": "eschaton", "from": frm, "ts": round(time.time(), 3),
+           "priority": "ask", "body": q, "ref": (ref or None)}
+    rec["sig"] = sign(rec)
+    rec.update({"kind": "ask", "default": d, "minutes": minutes, "deadline": round(rec["ts"] + minutes * 60, 3)})
+    path = os.path.join(ESCALATION, f"{int(rec['ts'] * 1000)}-{rec['id']}.json")
+    with open(path, "w") as f:
+        json.dump(rec, f)
+    return rec
+
+
+def answer_path(ask_id):
+    return os.path.join(ANSWERS, f"{ask_id}.json")
+
+
+def write_answer(ask_id, answer, source):
+    ensure_dirs()
+    rec = {"id": ask_id, "answer": clean_body(answer)[:ALARM_MAX], "source": source, "at": round(time.time(), 3)}
+    tmp = answer_path(ask_id) + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f)
+    os.replace(tmp, answer_path(ask_id))
+    return rec
+
+
+def read_answer(ask_id):
+    try:
+        with open(answer_path(ask_id)) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def claude_transcript(session_id):
+    import glob
+    hits = glob.glob(os.path.join(CLAUDE_PROJECTS, "*", f"{session_id}.jsonl"))
+    return hits[0] if hits else None
+
+
+def typed_since(session_id, since_ts, offset=None):
+    """What the human typed into this Claude session since `since_ts` (epoch),
+    read from the transcript's queue-operation records, which Claude Code
+    writes at typing time even while a tool call is running (measured 9/19).
+    Returns (texts, new_offset); texts is [] when nothing was typed."""
+    path = claude_transcript(session_id) if session_id else None
+    if not path:
+        return [], offset
+    texts = []
+    try:
+        with open(path) as f:
+            f.seek(offset or 0)
+            while True:
+                raw = f.readline()
+                if not raw or not raw.endswith("\n"):
+                    break
+                offset = f.tell()
+                if '"queue-operation"' not in raw or '"enqueue"' not in raw:
+                    continue
+                try:
+                    e = json.loads(raw)
+                except Exception:
+                    continue
+                if e.get("type") != "queue-operation" or e.get("operation") != "enqueue":
+                    continue
+                d = parse_ts(e.get("timestamp"))
+                if d is not None and d >= since_ts and e.get("content"):
+                    texts.append(str(e["content"]))
+    except OSError:
+        pass
+    return texts, offset
+
+
+def parse_ts(ts):
+    import datetime as dt
+    try:
+        return dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def transcript_end(session_id):
+    path = claude_transcript(session_id) if session_id else None
+    try:
+        return os.path.getsize(path) if path else 0
+    except OSError:
+        return 0
+
+
+def ring_file_end(agent):
+    try:
+        return os.path.getsize(os.path.join(RINGS, f"{agent}.ring"))
+    except OSError:
+        return 0
 
 
 def _name(n):
@@ -340,6 +464,92 @@ def codex_queue_pending(queue_id):
 _PRIMED = False
 
 
+def claude_session_live(session_id):
+    """A live Claude Code process holds this session (its daemon record's pid is alive)."""
+    import glob
+    for p in glob.glob(os.path.join(CLAUDE_SESSIONS, "*.json")):
+        try:
+            with open(p) as f:
+                meta = json.load(f)
+        except Exception:
+            continue
+        if meta.get("sessionId") == session_id:
+            try:
+                os.kill(int(meta.get("pid") or 0), 0)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def codex_rollout(thread):
+    import glob
+    hits = glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", f"*{thread}.jsonl"))
+    return hits[0] if hits else None
+
+
+def codex_thread_live(thread):
+    """A running codex process has the rollout open (lsof); absent → sleeper."""
+    path = codex_rollout(thread)
+    if not path:
+        return False
+    try:
+        out = subprocess.run(["/usr/sbin/lsof", "-t", path], capture_output=True, text=True, timeout=10)
+        return bool(out.stdout.strip())
+    except Exception:
+        return True  # unknown → assume live; never double-write a transcript
+
+
+def _spawn_detached(cmd, cwd, logpath):
+    with open(logpath, "ab") as log_f:
+        proc = subprocess.Popen(cmd, cwd=cwd or HOME, stdin=subprocess.DEVNULL, stdout=log_f,
+                                stderr=subprocess.STDOUT, start_new_session=True)
+    return proc.pid
+
+
+def last_cwd(transcript):
+    """The cwd the session last ran in (each Claude event carries one)."""
+    try:
+        with open(transcript, "rb") as f:
+            f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 200_000))
+            tail = f.read().decode("utf-8", "ignore")
+        for raw in reversed(tail.splitlines()):
+            if '"cwd"' in raw:
+                try:
+                    cwd = json.loads(raw).get("cwd")
+                    if cwd and os.path.isdir(cwd):
+                        return cwd
+                except Exception:
+                    continue
+    except OSError:
+        pass
+    return HOME
+
+
+def resume_sleeper(agent, rec, line, verified):
+    """Wake a session no process holds by resuming its transcript with the
+    notice as the prompt. Opt-in (registry sleeper: true); refuses while a live
+    process holds the transcript (two writers would corrupt it)."""
+    ensure_dirs()
+    logpath = os.path.join(SLEEPERS, f"{agent}-{int(time.time())}.log")
+    text = notice(line, verified)
+    if rec.get("harness") == "claude" and rec.get("session_id"):
+        sid = rec["session_id"]
+        if claude_session_live(sid):
+            return False, "claude session is live; the hook delivers instead"
+        transcript = claude_transcript(sid)
+        if not transcript:
+            return False, f"no transcript for {sid}"
+        pid = _spawn_detached([CLAUDE_BIN, "-p", "--resume", sid, text], last_cwd(transcript), logpath)
+        return True, f"claude -p --resume {sid[:8]} (pid {pid}, log {os.path.basename(logpath)})"
+    if rec.get("harness") == "codex" and rec.get("thread"):
+        if codex_thread_live(rec["thread"]):
+            return False, "codex thread is live; the queue delivers instead"
+        pid = _spawn_detached([CODEX_BIN, "exec", "resume", rec["thread"], text], HOME, logpath)
+        return True, f"codex exec resume {rec['thread'][:8]} (pid {pid}, log {os.path.basename(logpath)})"
+    return False, "no resumable recipe"
+
+
 def one_pass(now=None):
     """Deliver new wake/alarm rings; record everything the daemon saw. On the
     first pass of a process, ring files the state has never seen are history
@@ -368,7 +578,13 @@ def one_pass(now=None):
                         rec["via"] = "refused-unverified"
                     else:
                         r = recipe(agent)
-                        if r and r.get("harness") == "codex" and r.get("thread"):
+                        if r and r.get("sleeper") and (
+                                (r.get("harness") == "claude" and r.get("session_id") and not claude_session_live(r["session_id"]))
+                                or (r.get("harness") == "codex" and r.get("thread") and not codex_thread_live(r["thread"]))):
+                            ok, info = resume_sleeper(agent, r, line, verified)
+                            rec["via"] = "resume" if ok else None
+                            log(f"{'resumed' if ok else 'FAILED to resume'} sleeper {agent}: {info}")
+                        elif r and r.get("harness") == "codex" and r.get("thread"):
                             ok, info = deliver_codex(r, line, verified)
                             rec["via"] = "codex-queue" if ok else None
                             rec["queue_id"] = codex_queue_id(info) if ok else None
@@ -430,6 +646,15 @@ def main(argv):
         ref = rest[rest.index("--ref") + 1] if "--ref" in rest else None
         body = [w for i, w in enumerate(rest) if w not in ("--from", "--ref") and (i == 0 or rest[i - 1] not in ("--from", "--ref"))]
         print(json.dumps(alarm(frm, " ".join(body), ref))); return 0
+    if cmd == "ask":
+        frm = rest[rest.index("--from") + 1] if "--from" in rest else "unknown"
+        default = rest[rest.index("--default") + 1] if "--default" in rest else "yes"
+        minutes = rest[rest.index("--minutes") + 1] if "--minutes" in rest else "10"
+        skip = {"--from", "--default", "--minutes"}
+        body = [w for i, w in enumerate(rest) if w not in skip and (i == 0 or rest[i - 1] not in skip)]
+        print(json.dumps(ask(frm, " ".join(body), default, minutes))); return 0
+    if cmd == "answer":
+        print(json.dumps(write_answer(rest[0], " ".join(rest[1:]), "cli"))); return 0
     if cmd == "status":
         st = load_state()
         print(json.dumps({"root": ROOT, "offsets": st["offsets"],

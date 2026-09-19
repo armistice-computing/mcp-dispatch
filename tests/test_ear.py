@@ -180,6 +180,89 @@ class EarTests(unittest.TestCase):
         self.assertIn("UNDRAINED", text); self.assertIn("drained: epsilon took ring", text)
         os.environ.pop("EAR_CODEX_QUEUE_DB", None)
 
+    def _fake_claude(self, session_id, live_pid=None):
+        """A fake ~/.claude: a transcript for the session and, if live_pid, a daemon record."""
+        projects = os.path.join(self.td.name, "projects", "-proj"); os.makedirs(projects, exist_ok=True)
+        sessions = os.path.join(self.td.name, "sessions"); os.makedirs(sessions, exist_ok=True)
+        transcript = os.path.join(projects, f"{session_id}.jsonl")
+        with open(transcript, "w") as f:
+            f.write(json.dumps({"type": "user", "cwd": self.td.name, "timestamp": "2026-09-19T15:00:00Z"}) + "\n")
+        if live_pid:
+            with open(os.path.join(sessions, "1.json"), "w") as f:
+                json.dump({"pid": live_pid, "sessionId": session_id}, f)
+        self.ear.CLAUDE_PROJECTS = os.path.join(self.td.name, "projects")
+        self.ear.CLAUDE_SESSIONS = sessions
+        return transcript
+
+    def test_typed_since_reads_queue_operations_written_while_a_tool_runs(self):
+        t = self._fake_claude("s-typed")
+        texts, off = self.ear.typed_since("s-typed", 0)
+        self.assertEqual(texts, [])
+        with open(t, "a") as f:
+            f.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-09-19T15:01:00Z",
+                                "sessionId": "s-typed", "content": "yes go ahead"}) + "\n")
+            f.write(json.dumps({"type": "queue-operation", "operation": "remove", "timestamp": "2026-09-19T15:01:05Z",
+                                "sessionId": "s-typed", "content": "yes go ahead"}) + "\n")
+        texts, off2 = self.ear.typed_since("s-typed", 0, off)
+        self.assertEqual(texts, ["yes go ahead"])
+        self.assertEqual(self.ear.typed_since("s-typed", 0, off2)[0], [], "already read")
+        since = self.ear.parse_ts("2026-09-19T15:02:00Z")
+        self.assertEqual(self.ear.typed_since("s-typed", since, off)[0], [], "older than since")
+
+    def test_ask_posts_on_the_bus_and_answers_round_trip(self):
+        rec = self.ear.ask("gamma", "Ship it?", "yes", 5, ref="msg-3")
+        self.assertEqual(rec["kind"], "ask"); self.assertEqual(rec["default"], "yes")
+        self.assertAlmostEqual(rec["deadline"] - rec["ts"], 300, delta=1)
+        files = os.listdir(self.ear.ESCALATION); self.assertEqual(len(files), 1)
+        self.assertTrue(self.ear.verify({k: v for k, v in rec.items() if k not in ("kind", "default", "minutes", "deadline")}))
+        self.assertIsNone(self.ear.read_answer(rec["id"]))
+        self.ear.write_answer(rec["id"], "no, wait for beta", "notification")
+        self.assertEqual(self.ear.read_answer(rec["id"])["answer"], "no, wait for beta")
+        with self.assertRaises(ValueError):
+            self.ear.ask("gamma", "", "yes", 5)
+
+    def test_sleeper_resume_refuses_a_live_session_and_resumes_a_dead_one(self):
+        stub = os.path.join(self.td.name, "claude")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + os.path.join(self.td.name, "claude-calls") + "\n")
+        os.chmod(stub, 0o755); self.ear.CLAUDE_BIN = stub
+        self._fake_claude("s-live", live_pid=os.getpid())
+        self.register("beta", harness="claude", session_id="s-live", sleeper=True)
+        self.ear.one_pass()
+        self.ear.ring("beta", "gamma", "wake up", "wake"); self.ear.one_pass()
+        self.assertFalse(os.path.exists(os.path.join(self.td.name, "claude-calls")), "live: never resumed")
+        self._fake_claude("s-dead", live_pid=None)
+        self.register("beta", harness="claude", session_id="s-dead", sleeper=True)
+        line = self.ear.ring("beta", "gamma", "wake up", "wake"); self.ear.one_pass()
+        import time as _t
+        for _ in range(20):
+            if os.path.exists(os.path.join(self.td.name, "claude-calls")): break
+            _t.sleep(0.1)
+        calls = open(os.path.join(self.td.name, "claude-calls")).read()
+        self.assertIn("-p --resume s-dead EAR PEER NOTICE FROM GAMMA, NOT ESCHATON", calls)
+        self.assertEqual(self.ear.load_state()["delivered"][line["id"]]["via"], "resume")
+
+    def test_door_holds_and_delivers_a_ring_then_shares_the_offset(self):
+        import threading, time as _t
+        self.register("gamma", harness="claude", session_id="s-door", door_seconds=3)
+        env = dict(os.environ)
+        door = os.path.join(HERE, "ring-door.py")
+        def run(stdin):
+            return subprocess.run([sys.executable, door, "--agent", "gamma"], input=json.dumps(stdin),
+                                  capture_output=True, text=True, env=env).stdout
+        # no ring within the window: silent
+        t0 = _t.time(); self.assertEqual(run({"session_id": "sess-d"}), ""); self.assertGreaterEqual(_t.time() - t0, 2.5)
+        # a ring during the hold: block with the ring as the reason
+        threading.Timer(0.7, lambda: self.ear.ring("gamma", "beta", "look at this", "knock", ref="msg-7")).start()
+        out = json.loads(run({"session_id": "sess-d"}))
+        self.assertEqual(out["decision"], "block"); self.assertIn("dispatch msg-7", out["reason"]); self.assertIn("<ring>", out["reason"])
+        # stop_hook_active: no second hold; and the deliver hook does not show it again
+        self.assertEqual(run({"session_id": "sess-d", "stop_hook_active": True}), "")
+        deliver = os.path.join(HERE, "ring-deliver.py")
+        again = subprocess.run([sys.executable, deliver, "--agent", "gamma"], input=json.dumps({"session_id": "sess-d"}),
+                               capture_output=True, text=True, env=env).stdout
+        self.assertEqual(again, "")
+
 
 if __name__ == "__main__":
     unittest.main()

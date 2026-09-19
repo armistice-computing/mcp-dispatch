@@ -86,3 +86,43 @@ def test_alarm_is_its_own_channel_with_its_own_message(tmp_path, monkeypatch):
     ear = srv._ear_module()
     assert ear.verify({k: v for k, v in rec.items() if k != "kind"})
     assert _rings(tmp_path, "eschaton") == [], "an alarm is not a ring"
+
+
+
+def test_listen_returns_when_a_ring_lands(tmp_path, monkeypatch):
+    import asyncio, threading, time
+    srv = _load(tmp_path, monkeypatch)
+    ear = srv._ear_module()
+    threading.Timer(1.0, lambda: ear.ring("gamma", "beta", "hello", "knock", ref="msg-5")).start()
+    t0 = time.time()
+    out = asyncio.run(srv.listen_tool(timeout_s=20))
+    assert out["reason"] == "ring" and out["rings"][0]["ref"] == "msg-5" and out["rings"][0]["verified"]
+    assert 0.5 < time.time() - t0 < 5
+
+
+def test_listen_times_out_quietly(tmp_path, monkeypatch):
+    import asyncio
+    srv = _load(tmp_path, monkeypatch)
+    out = asyncio.run(srv.listen_tool(timeout_s=1))
+    assert out["reason"] == "timeout" and out["rings"] == [] and out["typed"] == []
+
+
+def test_ask_returns_the_notification_answer_or_the_default(tmp_path, monkeypatch):
+    import asyncio, threading, time
+    srv = _load(tmp_path, monkeypatch)
+    ear = srv._ear_module()
+    # answered: the escalation daemon (here: a timer) writes the answer file
+    def answer_soon():
+        time.sleep(1.0)
+        rec = json.loads(sorted((tmp_path / "escalation").glob("*.json"))[0].read_text())
+        ear.write_answer(rec["id"], "no", "notification")
+    threading.Thread(target=answer_soon).start()
+    out = asyncio.run(srv.ask_tool("Ship it?", "yes", minutes=5))
+    assert out["answered"] and out["answer"] == "no" and out["source"] == "notification" and not out["default_applied"]
+    # default: a one-second deadline
+    real_ask = ear.ask
+    def short_ask(frm, q, d, m, ref=None):
+        rec = real_ask(frm, q, d, m, ref); rec["deadline"] = time.time() + 1.0; return rec
+    monkeypatch.setattr(ear, "ask", short_ask)
+    out = asyncio.run(srv.ask_tool("Merge now?", "wait", minutes=5))
+    assert out["default_applied"] and out["answer"] == "wait" and out["source"] == "default"

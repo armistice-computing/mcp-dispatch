@@ -20,6 +20,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +68,34 @@ def notify(title, subtitle, text):
         return False, repr(e)
 
 
+def ask_notification(rec):
+    """Post a question with a reply field and wait (in this thread) up to the
+    deadline for what Eschaton types; write the answer file. terminal-notifier
+    prints the typed text, or @TIMEOUT (rc 6) when the window closes."""
+    ask_id = rec.get("id", "?")
+    remaining = max(5, int(float(rec.get("deadline", 0)) - time.time()))
+    title = f"Sophia · question from {rec.get('from', '?')}"
+    subtitle = f"default \"{rec.get('default', '')}\" in {rec.get('minutes', '?')} min — reply here"
+    if NOTIFIER:
+        cmd = [NOTIFIER, "-title", title, "-subtitle", subtitle, "-message", rec.get("body", ""),
+               "-reply", "answer", "-timeout", str(remaining), "-sound", "default", "-group", f"sophia-ask-{ask_id}"]
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=remaining + 15)
+            text = (out.stdout or "").strip()
+        except Exception as e:
+            log(f"ask {ask_id}: notifier failed {e!r}")
+            return
+        if text and text != "@TIMEOUT" and not text.startswith("@"):
+            if ear.read_answer(ask_id) is None:  # the terminal may have answered first
+                ear.write_answer(ask_id, text, "notification")
+                log(f"ask {ask_id}: answered by notification")
+            return
+        log(f"ask {ask_id}: notification closed without an answer ({text or 'no output'})")
+        return
+    ok, err = notify(title, subtitle, rec.get("body", ""))
+    log(f"ask {ask_id}: no reply field available (osascript fallback {'ok' if ok else err}); answer via terminal or `ear.py answer`")
+
+
 def deliver(path):
     try:
         with open(path) as f:
@@ -74,6 +103,14 @@ def deliver(path):
     except Exception as e:
         log(f"unreadable {os.path.basename(path)}: {e!r}")
         return False
+    if rec.get("kind") == "ask":
+        verified = ear.verify({k: v for k, v in rec.items() if k not in ("kind", "default", "minutes", "deadline")})
+        if not verified:
+            log(f"REFUSED unverified ask {rec.get('id', '?')}")
+            return True  # consumed, never posted
+        threading.Thread(target=ask_notification, args=(rec,), daemon=True).start()
+        log(f"ask {rec.get('id', '?')} from {rec.get('from', '?')} posted: {rec.get('body', '')[:80]}")
+        return True
     verified = ear.verify({k: v for k, v in rec.items() if k != "kind"})
     who = rec.get("from", "?")
     to = rec.get("to", "?")
