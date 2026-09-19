@@ -10,6 +10,8 @@
 #   ai.sophia.discord      the Discord door (her second channel; needs the bot
 #                          token in the login keychain and ~/.sophia/discord/config.json;
 #                          without them it logs once a minute and waits)
+#   ai.sophia.beta-watch   the secretary's clock: rings beta-watch (wake) on the
+#                          hour 09:00–21:00 and at 21:30; the Ear resumes the sleeper
 # Re-run after pulling changes. State in ~/.sophia/ear is never touched.
 set -euo pipefail
 
@@ -20,7 +22,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 UID_="$(id -u)"
 
 mkdir -p "$BIN" "$AGENTS"
-for f in ear.py escalation.py ring-deliver.py ring-door.py ring_deliver_scope.py discord_door.py; do
+for f in ear.py escalation.py ring-deliver.py ring-door.py ring_deliver_scope.py discord_door.py beta-watch-clock.sh; do
   install -m 0755 "$HERE/$f" "$BIN/$f"
 done
 
@@ -32,7 +34,8 @@ if [ ! -x "$DISCORD_ROOT/venv/bin/python" ]; then
 fi
 uv pip install --quiet --python "$DISCORD_ROOT/venv/bin/python" "discord.py==2.7.1"
 
-JOBS="ai.sophia.ear ai.sophia.escalation ai.sophia.discord"
+# ai.sophia.beta-watch is the secretary's clock: harmless until registry/beta-watch.json names a sleeper.
+JOBS="ai.sophia.ear ai.sophia.escalation ai.sophia.discord ai.sophia.beta-watch"
 for job in $JOBS; do
   sed "s#/Users/eschaton/Documents/GitHub/sophia-dispatch/ear/#$BIN/#g; s#/Users/eschaton/.sophia/ear/#$ROOT/#g; s#/Users/eschaton/.sophia/discord/#$DISCORD_ROOT/#g" \
     "$HERE/$job.plist" > "$AGENTS/$job.plist"
