@@ -223,6 +223,52 @@ class DoorTests(unittest.TestCase):
         out = self.go(door.inbound("881729836371046492", "hi", message_id=3))
         self.assertFalse(out["accepted"])
 
+    def test_ask_channel_routes_to_the_phone_the_mac_or_both(self):
+        door = self.door()
+        self.go(door.one_pass())
+        # granted sender: default channel is the phone
+        phone = self.ear.ask("beta", "phone?", "no", 10)
+        self.assertEqual(phone["channel"], "discord")
+        mac = self.ear.ask("beta", "mac?", "no", 10, channel="notification")
+        both = self.ear.ask("beta", "both?", "no", 10, channel="both")
+        self.go(door.one_pass())
+        texts = "\n".join(self.sent)
+        self.assertIn("phone?", texts)
+        self.assertIn("both?", texts)
+        self.assertNotIn("mac?", texts, "a notification-only ask never reaches the phone")
+        self.assertIn(mac["id"], self.door_mod.load_state()["seen"])
+        self.assertTrue(any("phone?" in s and s.endswith("— reply here_") for s in self.sent), self.sent)
+        # ungranted sender: default is the Mac, and the phone is refused
+        ungranted = self.ear.ask("gamma", "gamma?", "no", 10)
+        self.assertEqual(ungranted["channel"], "notification")
+        with self.assertRaises(PermissionError):
+            self.ear.ask("gamma", "gamma phone?", "no", 10, channel="discord")
+        with self.assertRaises(ValueError):
+            self.ear.ask("beta", "where?", "no", 10, channel="carrier-pigeon")
+        # the escalation daemon consumes a discord-only ask without posting it
+        import escalation
+        esc = importlib.reload(escalation)
+        posted = []
+        esc.ask_notification = lambda rec: posted.append(rec["id"])
+        path = [p for p in os.listdir(self.ear.ESCALATION) if phone["id"] in p][0]
+        self.assertTrue(esc.deliver(os.path.join(self.ear.ESCALATION, path)))
+        self.assertEqual(posted, [])
+        path = [p for p in os.listdir(self.ear.ESCALATION) if both["id"] in p][0]
+        self.assertTrue(esc.deliver(os.path.join(self.ear.ESCALATION, path)))
+        self.assertEqual(posted, [both["id"]])
+
+    def test_inbox_reads_newest_last_with_since_and_limit(self):
+        door = self.door()
+        self.go(door.one_pass())
+        for i, text in enumerate(["first", "second", "third"]):
+            self.go(door.inbound("881729836371046492", text, message_id=100 + i))
+        rows = self.ear.read_inbox()
+        self.assertEqual([r["text"] for r in rows], ["first", "second", "third"])
+        self.assertEqual([r["text"] for r in self.ear.read_inbox(limit=2)], ["second", "third"])
+        self.assertEqual([r["text"] for r in self.ear.read_inbox(since_ts=rows[0]["ts"])], ["second", "third"])
+        os.remove(self.door_mod.INBOX)
+        self.assertEqual(self.ear.read_inbox(), [])
+
     def test_answered_ask_is_not_answered_again_by_the_next_reply(self):
         door = self.door()
         self.go(door.one_pass())

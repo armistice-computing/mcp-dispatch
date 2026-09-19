@@ -121,8 +121,8 @@ def test_ask_returns_the_notification_answer_or_the_default(tmp_path, monkeypatc
     assert out["answered"] and out["answer"] == "no" and out["source"] == "notification" and not out["default_applied"]
     # default: a one-second deadline
     real_ask = ear.ask
-    def short_ask(frm, q, d, m, ref=None):
-        rec = real_ask(frm, q, d, m, ref); rec["deadline"] = time.time() + 1.0; return rec
+    def short_ask(frm, q, d, m, ref=None, channel=None):
+        rec = real_ask(frm, q, d, m, ref, channel=channel); rec["deadline"] = time.time() + 1.0; return rec
     monkeypatch.setattr(ear, "ask", short_ask)
     out = asyncio.run(srv.ask_tool("Merge now?", "wait", minutes=5))
     assert out["default_applied"] and out["answer"] == "wait" and out["source"] == "default"

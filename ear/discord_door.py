@@ -153,8 +153,9 @@ class Door:
             solo = senders == [str(who).lower()]
             return body if (solo and verified) else f"**{who}{tag}**\n{body}"
         if kind == "ask":
+            where = "reply here" if rec.get("channel") == "discord" else "reply here or in the notification"
             return (f"❓ **{who} asks{tag}**\n{body}\n"
-                    f"_default “{rec.get('default', '')}” in {rec.get('minutes', '?')} min — reply here or in the notification_")
+                    f"_default “{rec.get('default', '')}” in {rec.get('minutes', '?')} min — {where}_")
         return f"🔔 **alarm from {who}{tag}**\n{body}"
 
     async def send(self, text):
@@ -242,6 +243,9 @@ class Door:
                 continue
             if kind == "ask" and float(rec.get("deadline", 0)) <= self.now():
                 seen.add(rid)  # already decided by its default; never ask a dead question
+                continue
+            if kind == "ask" and rec.get("channel", "both") == "notification":
+                seen.add(rid)  # hers to answer on the Mac; the phone stays quiet
                 continue
             try:
                 await self.send(self.render(rec, True))

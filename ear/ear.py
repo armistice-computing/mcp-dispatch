@@ -48,6 +48,8 @@ Run:  python3 ear/ear.py daemon
       python3 ear/ear.py ring --to epsilon --from gamma --priority wake --ref msg-x "preview"
       python3 ear/ear.py alarm --from gamma "short, punchy, for her"
       python3 ear/ear.py dm --from beta "a note for her phone (Discord door; granted senders only)"
+      python3 ear/ear.py ask --from beta --default "no" --minutes 10 --channel discord "question?"
+      python3 ear/ear.py inbox 20        # what she sent through the door
       python3 ear/ear.py status
 """
 import fcntl
@@ -91,6 +93,12 @@ DISCORD_OUTBOX = os.path.join(DISCORD, "outbox")
 DISCORD_CONFIG = os.path.join(DISCORD, "config.json")
 DM_MAX = 1900  # under Discord's 2000-char message limit, room for a header
 DM_CHANNELS = ("discord",)
+# Where an ask() is posted. "notification" = the Mac (terminal-notifier reply
+# field); "discord" = her phone through the door; "both" = both. Her ruling
+# 2026-09-19: a question and a siren are different things, keep them apart —
+# so the default is the phone once a door is granted, the Mac otherwise.
+ASK_CHANNELS = ("discord", "notification", "both")
+DISCORD_INBOX = os.path.join(DISCORD, "inbox.jsonl")
 SLEEPERS = os.path.join(ROOT, "sleepers")
 CLAUDE_SESSIONS = os.environ.get("EAR_CLAUDE_SESSIONS") or os.path.join(HOME, ".claude", "sessions")
 CLAUDE_PROJECTS = os.environ.get("EAR_CLAUDE_PROJECTS") or os.path.join(HOME, ".claude", "projects")
@@ -213,23 +221,35 @@ def _recent_alarms(frm, window_s):
     return n
 
 
-def ask(frm, question, default, minutes, ref=None):
+def default_ask_channel(frm):
+    """The phone when the asker may use the door, else the Mac."""
+    return "discord" if dm_granted(frm) else "notification"
+
+
+def ask(frm, question, default, minutes, ref=None, channel=None):
     """A question for Eschaton with a timed default (her idea, 2026-09-11: the
     honest form of "starting unless you say otherwise" names the default,
-    names the window, and proceeds). Posted on the escalation bus with a reply
-    field; the answer file is written by the escalation daemon (notification
-    reply) or found by the asker (typed in its own terminal)."""
+    names the window, and proceeds). Posted on the escalation bus; `channel`
+    says which doors carry it (the escalation daemon posts the notification,
+    the Discord door DMs it), and the answer file is written by whichever
+    door she answers through, or found by the asker (typed in its terminal)."""
     frm = _name(frm)
     q = clean_body(question)[:ALARM_MAX]
     d = clean_body(default)[:200]
     if not q or not d:
         raise ValueError("ask needs a question and a default")
     minutes = max(1, min(int(minutes), ASK_MAX_MINUTES))
+    channel = (channel or default_ask_channel(frm)).strip().lower()
+    if channel not in ASK_CHANNELS:
+        raise ValueError(f"ask channel must be one of {ASK_CHANNELS}")
+    if channel in ("discord", "both") and not dm_granted(frm):
+        raise PermissionError(f"ask on discord is not granted to {frm}: the grant is Eschaton's, in {DISCORD_CONFIG}")
     ensure_dirs()
     rec = {"id": secrets.token_hex(6), "to": "eschaton", "from": frm, "ts": round(time.time(), 3),
            "priority": "ask", "body": q, "ref": (ref or None)}
     rec["sig"] = sign(rec)
-    rec.update({"kind": "ask", "default": d, "minutes": minutes, "deadline": round(rec["ts"] + minutes * 60, 3)})
+    rec.update({"kind": "ask", "default": d, "minutes": minutes, "deadline": round(rec["ts"] + minutes * 60, 3),
+                "channel": channel})
     path = os.path.join(ESCALATION, f"{int(rec['ts'] * 1000)}-{rec['id']}.json")
     with open(path, "w") as f:
         json.dump(rec, f)
@@ -290,6 +310,26 @@ def dm(frm, message, channel="discord", ref=None):
         json.dump(rec, f, ensure_ascii=False)
     os.replace(tmp, path)
     return rec
+
+
+def read_inbox(limit=20, since_ts=None):
+    """What Eschaton sent through the door, newest last: the record behind a
+    ring from "discord". `since_ts` (epoch) narrows to what is newer."""
+    rows = []
+    try:
+        with open(DISCORD_INBOX) as f:
+            for line in f:
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                if since_ts is not None and float(rec.get("ts", 0)) <= float(since_ts):
+                    continue
+                rows.append(rec)
+    except FileNotFoundError:
+        return []
+    limit = max(1, min(int(limit), 200))
+    return rows[-limit:]
 
 
 def answer_path(ask_id):
@@ -861,9 +901,12 @@ def main(argv):
         frm = rest[rest.index("--from") + 1] if "--from" in rest else "unknown"
         default = rest[rest.index("--default") + 1] if "--default" in rest else "yes"
         minutes = rest[rest.index("--minutes") + 1] if "--minutes" in rest else "10"
-        skip = {"--from", "--default", "--minutes"}
+        channel = rest[rest.index("--channel") + 1] if "--channel" in rest else None
+        skip = {"--from", "--default", "--minutes", "--channel"}
         body = [w for i, w in enumerate(rest) if w not in skip and (i == 0 or rest[i - 1] not in skip)]
-        print(json.dumps(ask(frm, " ".join(body), default, minutes))); return 0
+        print(json.dumps(ask(frm, " ".join(body), default, minutes, channel=channel))); return 0
+    if cmd == "inbox":
+        print(json.dumps(read_inbox(int(rest[0]) if rest else 20), ensure_ascii=False, indent=1)); return 0
     if cmd == "answer":
         print(json.dumps(write_answer(rest[0], " ".join(rest[1:]), "cli"))); return 0
     if cmd == "dm":

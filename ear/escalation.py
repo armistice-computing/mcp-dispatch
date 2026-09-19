@@ -104,10 +104,13 @@ def deliver(path):
         log(f"unreadable {os.path.basename(path)}: {e!r}")
         return False
     if rec.get("kind") == "ask":
-        verified = ear.verify({k: v for k, v in rec.items() if k not in ("kind", "default", "minutes", "deadline")})
+        verified = ear.verify({k: v for k, v in rec.items() if k not in ("kind", "default", "minutes", "deadline", "channel")})
         if not verified:
             log(f"REFUSED unverified ask {rec.get('id', '?')}")
             return True  # consumed, never posted
+        if rec.get("channel", "notification") == "discord":
+            log(f"ask {rec.get('id', '?')} from {rec.get('from', '?')} is for the Discord door; no notification")
+            return True  # consumed here so the file moves to delivered/ for the door to find
         threading.Thread(target=ask_notification, args=(rec,), daemon=True).start()
         log(f"ask {rec.get('id', '?')} from {rec.get('from', '?')} posted: {rec.get('body', '')[:80]}")
         return True
