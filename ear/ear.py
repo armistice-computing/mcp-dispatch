@@ -79,6 +79,8 @@ BODY_MAX = 280
 ALARM_MAX = 500
 PREVIEW_CHARS = 120
 ASK_MAX_MINUTES = 240
+ALARMS_PER_HOUR = 3   # a bus she cannot silence stays quiet enough to be believed
+RESUME_COOLDOWN_S = 90  # one resume per sleeper until its session can register
 ANSWERS = os.path.join(ROOT, "answers")
 SLEEPERS = os.path.join(ROOT, "sleepers")
 CLAUDE_SESSIONS = os.environ.get("EAR_CLAUDE_SESSIONS") or os.path.join(HOME, ".claude", "sessions")
@@ -149,7 +151,7 @@ def ring(to, frm, body, priority="knock", ref=None):
         raise ValueError("a ring needs a one-line body (a pointer, not the mail)")
     ensure_dirs()
     line = {"id": secrets.token_hex(6), "to": to, "from": frm, "ts": round(time.time(), 3),
-            "priority": priority, "body": body, "ref": (ref or None)}
+            "priority": priority, "body": body, "ref": (ref and clean_body(ref)[:120]) or None}
     line["sig"] = sign(line)
     path = os.path.join(RINGS, f"{to}.ring")
     with open(path, "a") as f:  # O_APPEND: one small write, atomic on local fs
@@ -173,14 +175,33 @@ def alarm(frm, message, ref=None):
     if not body:
         raise ValueError("an alarm needs a message for Eschaton")
     ensure_dirs()
+    recent = _recent_alarms(frm, 3600)
+    if recent >= ALARMS_PER_HOUR:
+        raise ValueError(f"{frm} has sent {recent} alarms in the last hour (limit {ALARMS_PER_HOUR}); "
+                         "an alarm is for what a human must know now — send dispatch, or wait")
     rec = {"id": secrets.token_hex(6), "to": "eschaton", "from": frm, "ts": round(time.time(), 3),
-           "priority": "alarm", "body": body, "ref": (ref or None)}
+           "priority": "alarm", "body": body, "ref": (ref and clean_body(ref)[:120]) or None}
     rec["sig"] = sign(rec)
     rec["kind"] = "alarm"
     path = os.path.join(ESCALATION, f"{int(rec['ts'] * 1000)}-{rec['id']}.json")
     with open(path, "w") as f:
         json.dump(rec, f)
     return rec
+
+
+def _recent_alarms(frm, window_s):
+    import glob
+    cutoff = time.time() - window_s
+    n = 0
+    for path in glob.glob(os.path.join(ESCALATION, "*.json")) + glob.glob(os.path.join(ESCALATION, "delivered", "*.json")):
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+        except Exception:
+            continue
+        if rec.get("kind") == "alarm" and rec.get("from") == frm and float(rec.get("ts") or 0) >= cutoff:
+            n += 1
+    return n
 
 
 def ask(frm, question, default, minutes, ref=None):
@@ -345,6 +366,40 @@ class Locked:
     def __exit__(self, *a):
         fcntl.flock(self.fd, fcntl.LOCK_UN)
         os.close(self.fd)
+
+
+class SessionMarker:
+    """The per-session hook offset (delivered/<session>.json), read and written
+    under a lock and replaced atomically, so two hooks firing at once cannot
+    both deliver the same backlog, and a torn read cannot reset the marker to
+    'first sight' and skip rings (angel-code, 9/19)."""
+
+    def __init__(self, session_id):
+        ensure_dirs()
+        self.path = os.path.join(DELIVERED, f"{session_id}.json")
+        self.lock = Locked(self.path)
+        self.data = None
+
+    def __enter__(self):
+        self.lock.__enter__()
+        self.data = {"offset": None, "heard": 0}
+        try:
+            with open(self.path) as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                self.data.update(loaded)
+        except Exception:
+            pass
+        return self.data
+
+    def __exit__(self, *a):
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.data, f)
+            os.replace(tmp, self.path)
+        finally:
+            self.lock.__exit__(*a)
 
 
 def load_state():
@@ -587,6 +642,21 @@ def last_cwd(transcript):
     return HOME
 
 
+def agent_name_held_live(agent, except_session=None):
+    """Is `agent`'s dispatch name held by a live process of a DIFFERENT session?
+    A resumed sleeper must never take a name a live interactive session holds
+    (angel-code, 9/19: the explicit-identity fix would have let it)."""
+    pr = presence(agent)
+    pid = pr.get("pid")
+    if not pid:
+        return False
+    try:
+        os.kill(int(pid), 0)
+    except Exception:
+        return False
+    return (pr.get("session_id") or "") != (except_session or "")
+
+
 def resume_sleeper(agent, rec, line, verified):
     """Wake a session no process holds by resuming its transcript with the
     notice as the prompt. Opt-in (registry sleeper: true); refuses while a live
@@ -594,6 +664,8 @@ def resume_sleeper(agent, rec, line, verified):
     ensure_dirs()
     logpath = os.path.join(SLEEPERS, f"{agent}-{int(time.time())}.log")
     text = notice(line, verified)
+    if agent_name_held_live(agent, except_session=rec.get("session_id") or rec.get("thread")):
+        return False, f"{agent}'s name is held by a live session; not resuming under it"
     if rec.get("harness") == "claude" and rec.get("session_id"):
         sid = rec["session_id"]
         if claude_session_live(sid):
@@ -647,9 +719,17 @@ def one_pass(now=None):
                         elif r and r.get("sleeper") and (
                                 (r.get("harness") == "claude" and r.get("session_id") and not claude_session_live(r["session_id"]))
                                 or (r.get("harness") == "codex" and r.get("thread") and not codex_thread_live(r["thread"]))):
-                            ok, info = resume_sleeper(agent, r, line, verified)
-                            rec["via"] = "resume" if ok else None
-                            log(f"{'resumed' if ok else 'FAILED to resume'} sleeper {agent}: {info}")
+                            resuming = st.setdefault("resuming", {})
+                            since = now - float(resuming.get(agent) or 0)
+                            if since < RESUME_COOLDOWN_S:
+                                rec["via"] = None
+                                log(f"{agent} is already being resumed ({int(since)}s ago); this ring rides the hook")
+                            else:
+                                ok, info = resume_sleeper(agent, r, line, verified)
+                                rec["via"] = "resume" if ok else None
+                                if ok:
+                                    resuming[agent] = now
+                                log(f"{'resumed' if ok else 'FAILED to resume'} sleeper {agent}: {info}")
                         elif r and r.get("harness") == "codex" and r.get("thread"):
                             ok, info = deliver_codex(r, line, verified)
                             rec["via"] = "codex-queue" if ok else None

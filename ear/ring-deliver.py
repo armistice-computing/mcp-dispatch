@@ -36,35 +36,20 @@ def main():
         hook_input = {}
     session_id = (hook_input.get("session_id") or "unknown")[:80]
     agent = own_scope(hook_input)
-    ear.ensure_dirs()
-    marker_path = os.path.join(ear.DELIVERED, f"{session_id}.json")
-    marker = {"offset": None, "heard": 0}
-    try:
-        with open(marker_path) as f:
-            marker.update(json.load(f))
-    except Exception:
-        pass
-    ring_path = os.path.join(ear.RINGS, f"{agent}.ring")
-    if marker["offset"] is None:
-        # first sight of this session: history is not news
-        marker["offset"] = os.path.getsize(ring_path) if os.path.exists(ring_path) else 0
-        with open(marker_path, "w") as f:
-            json.dump(marker, f)
-        return
-    shown, offset = [], marker["offset"]
-    for pos, line, verified in ear.read_rings(agent, marker["offset"]):
-        offset = pos
-        shown.append((line, verified))
-    if offset != marker["offset"]:
+    with ear.SessionMarker(session_id) as marker:
+        if marker["offset"] is None:
+            # first sight of this session: history is not news
+            marker["offset"] = ear.ring_file_end(agent)
+            return
+        shown, offset = [], marker["offset"]
+        for pos, line, verified in ear.read_rings(agent, marker["offset"]):
+            offset = pos
+            shown.append((line, verified))
         marker["offset"] = offset
-    if not shown:
-        with open(marker_path, "w") as f:
-            json.dump(marker, f)
-        return
-    first = marker["heard"] == 0
-    marker["heard"] += len(shown)
-    with open(marker_path, "w") as f:
-        json.dump(marker, f)
+        if not shown:
+            return
+        first = marker["heard"] == 0
+        marker["heard"] += len(shown)
     shown = shown[-MAX_LINES:]
     lines = []
     if first:

@@ -299,6 +299,58 @@ class EarTests(unittest.TestCase):
         self.assertEqual(self.ear.load_state()["delivered"][line["id"]]["via"], "claude-inbox")
         self.assertEqual(self.calls_made(), [], "not codex")
 
+    def test_two_wakes_in_one_pass_resume_a_sleeper_once(self):
+        stub = os.path.join(self.td.name, "claude")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nprintf 'x\\n' >> " + os.path.join(self.td.name, "claude-calls") + "\n")
+        os.chmod(stub, 0o755); self.ear.CLAUDE_BIN = stub
+        self._fake_claude("s-dead", live_pid=None)
+        self.register("beta", harness="claude", session_id="s-dead", sleeper=True)
+        self.ear.one_pass()
+        self.ear.ring("beta", "gamma", "one", "wake"); self.ear.ring("beta", "alpha", "two", "wake")
+        self.ear.one_pass(); self.ear.one_pass()
+        import time as _t
+        for _ in range(20):
+            if os.path.exists(os.path.join(self.td.name, "claude-calls")): break
+            _t.sleep(0.1)
+        _t.sleep(0.2)
+        self.assertEqual(open(os.path.join(self.td.name, "claude-calls")).read().count("x"), 1, "one resume, not two")
+        with open(self.ear.LOG) as f:
+            self.assertIn("already being resumed", f.read())
+
+    def test_a_sleeper_never_takes_a_name_a_live_session_holds(self):
+        stub = os.path.join(self.td.name, "claude")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nprintf 'x\\n' >> " + os.path.join(self.td.name, "claude-calls") + "\n")
+        os.chmod(stub, 0o755); self.ear.CLAUDE_BIN = stub
+        self._fake_claude("s-dead", live_pid=None)
+        # beta's dispatch name is held by a live process of ANOTHER session
+        with open(os.path.join(self.ear.DISPATCH_PRESENCE, "beta.json"), "w") as f:
+            json.dump({"agent_id": "beta", "pid": os.getpid(), "session_id": "s-other-live"}, f)
+        self.register("beta", harness="claude", session_id="s-dead", sleeper=True)
+        self.ear.one_pass()
+        self.ear.ring("beta", "gamma", "wake", "wake"); self.ear.one_pass()
+        import time as _t; _t.sleep(0.3)
+        self.assertFalse(os.path.exists(os.path.join(self.td.name, "claude-calls")))
+        with open(self.ear.LOG) as f:
+            self.assertIn("held by a live session; not resuming", f.read())
+
+    def test_concurrent_hooks_deliver_a_backlog_once(self):
+        import threading
+        env = dict(os.environ); hook = os.path.join(HERE, "ring-deliver.py")
+        def run(out):
+            out.append(subprocess.run([sys.executable, hook, "--agent", "epsilon"], input=json.dumps({"session_id": "sess-c"}),
+                                      capture_output=True, text=True, env=env).stdout)
+        run([])  # first sight
+        for i in range(3):
+            self.ear.ring("epsilon", "gamma", f"ring {i}", "knock")
+        outs = []
+        ts = [threading.Thread(target=run, args=(outs,)) for _ in range(4)]
+        [t.start() for t in ts]; [t.join() for t in ts]
+        shown = sum(o.count("knock from gamma") for o in outs)
+        self.assertEqual(shown, 3, "each ring shown exactly once across concurrent hooks")
+        self.assertEqual(sum("a ring is a bell" in o for o in outs), 1, "the preamble once")
+
 
 if __name__ == "__main__":
     unittest.main()

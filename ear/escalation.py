@@ -112,12 +112,17 @@ def deliver(path):
         log(f"ask {rec.get('id', '?')} from {rec.get('from', '?')} posted: {rec.get('body', '')[:80]}")
         return True
     verified = ear.verify({k: v for k, v in rec.items() if k != "kind"})
+    if not verified:
+        # A file dropped in the directory without the secret is not an alarm.
+        # It is consumed and logged, never shown: a bus she cannot silence must
+        # not be ringable by whoever can write a directory (angel-code, 9/19).
+        log(f"REFUSED unverified alarm {rec.get('id', '?')} claiming from={rec.get('from', '?')}")
+        return True
     who = rec.get("from", "?")
     to = rec.get("to", "?")
     body = rec.get("body", "")
     ref = f"dispatch {rec['ref']}" if rec.get("ref") else time.strftime("%H:%M", time.localtime(float(rec.get("ts") or 0)))
-    tag = "" if verified else " (UNVERIFIED)"
-    ok, err = notify(f"{TITLE} from {who}{tag}", ref, body)
+    ok, err = notify(f"{TITLE} from {who}", ref, body)
     log(f"{'delivered' if ok else 'FAILED'} alarm {rec.get('id', '?')} from {who} to {to} verified={verified}{' ' + err if err else ''}")
     return ok
 

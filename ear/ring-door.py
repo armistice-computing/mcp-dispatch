@@ -41,30 +41,26 @@ def main():
         door_s = 0
     if door_s <= 0:
         return
-    ear.ensure_dirs()
-    marker_path = os.path.join(ear.DELIVERED, f"{session_id}.json")
-    marker = {"offset": None, "heard": 0}
-    try:
-        with open(marker_path) as f:
-            marker.update(json.load(f))
-    except Exception:
-        pass
-    if marker["offset"] is None:
-        marker["offset"] = ear.ring_file_end(agent)
+    # The door polls without holding the marker lock (a hold can last minutes);
+    # it takes the lock only to claim what it delivers.
+    with ear.SessionMarker(session_id) as marker:
+        if marker["offset"] is None:
+            marker["offset"] = ear.ring_file_end(agent)
+        start = marker["offset"]
     deadline = time.time() + door_s
     while True:
-        rings = list(ear.read_rings(agent, marker["offset"]))
+        rings = list(ear.read_rings(agent, start))
         if rings:
             break
         if time.time() >= deadline:
-            with open(marker_path, "w") as f:
-                json.dump(marker, f)
             return
         time.sleep(POLL_S)
-    marker["offset"] = rings[-1][0]
-    marker["heard"] += len(rings)
-    with open(marker_path, "w") as f:
-        json.dump(marker, f)
+    with ear.SessionMarker(session_id) as marker:
+        rings = [r for r in rings if r[0] > (marker["offset"] or 0)]  # another hook may have claimed some
+        if not rings:
+            return
+        marker["offset"] = rings[-1][0]
+        marker["heard"] += len(rings)
     lines = []
     for _pos, line, verified in rings[-5:]:
         stamp = time.strftime("%H:%M", time.localtime(float(line.get("ts") or 0)))
