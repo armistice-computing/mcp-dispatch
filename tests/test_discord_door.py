@@ -1,0 +1,217 @@
+"""The Discord door: dm() grant + signing, carrying the outbox, teeing the bus,
+her replies answering asks and waking agents. No Discord in these tests: the
+Door takes a fake sender."""
+import asyncio
+import importlib
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ear")
+
+
+class DoorTests(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        os.environ["EAR_ROOT"] = os.path.join(self.td.name, "ear")
+        os.environ["EAR_ESCALATION_DIR"] = os.path.join(self.td.name, "escalation")
+        os.environ["EAR_DISCORD_DIR"] = os.path.join(self.td.name, "discord")
+        sys.path.insert(0, HERE)
+        import ear
+        import discord_door
+        self.ear = importlib.reload(ear)
+        self.door_mod = importlib.reload(discord_door)
+        self.ear.ensure_dirs()
+        self.sent = []
+        self.cfg = {"user_id": "881729836371046492", "senders": ["beta"], "wake": ["beta"]}
+        self.grant(self.cfg)
+
+    def tearDown(self):
+        self.td.cleanup()
+        for k in ("EAR_ROOT", "EAR_ESCALATION_DIR", "EAR_DISCORD_DIR"):
+            os.environ.pop(k, None)
+
+    def grant(self, cfg):
+        os.makedirs(self.ear.DISCORD, exist_ok=True)
+        with open(self.ear.DISCORD_CONFIG, "w") as f:
+            json.dump(cfg, f)
+
+    async def fake_send(self, text):
+        self.sent.append(text)
+
+    def door(self, **kw):
+        return self.door_mod.Door(self.fake_send, cfg=kw.pop("cfg", self.cfg), **kw)
+
+    def go(self, coro):
+        return asyncio.run(coro)
+
+    # ---- dm() ------------------------------------------------------------
+    def test_dm_is_signed_bounded_keeps_lines_and_lands_in_outbox(self):
+        rec = self.ear.dm("beta", "  Morning brief:\n\n\n- tour at 2   pm\n- call   Lucy  \n")
+        self.assertEqual(rec["body"], "Morning brief:\n\n- tour at 2 pm\n- call Lucy")
+        self.assertEqual(rec["kind"], "dm")
+        self.assertEqual(rec["channel"], "discord")
+        stripped = {k: v for k, v in rec.items() if k not in ("kind", "channel")}
+        self.assertTrue(self.ear.verify(stripped))
+        files = os.listdir(self.ear.DISCORD_OUTBOX)
+        self.assertEqual(len(files), 1)
+        self.assertTrue(files[0].endswith(f"-{rec['id']}.json"))
+        long = self.ear.dm("beta", "x" * 5000)
+        self.assertEqual(len(long["body"]), self.ear.DM_MAX)
+
+    def test_dm_refuses_ungranted_sender_unknown_channel_and_empty(self):
+        with self.assertRaises(PermissionError):
+            self.ear.dm("gamma", "hello")
+        with self.assertRaises(ValueError):
+            self.ear.dm("beta", "hello", channel="signal")
+        with self.assertRaises(ValueError):
+            self.ear.dm("beta", "   \n  ")
+        self.assertEqual(os.listdir(self.ear.DISCORD_OUTBOX), [])
+        # no grant file at all: nothing is granted
+        os.remove(self.ear.DISCORD_CONFIG)
+        with self.assertRaises(PermissionError):
+            self.ear.dm("beta", "hello")
+
+    # ---- outbound --------------------------------------------------------
+    def test_door_carries_outbox_in_order_and_moves_to_delivered(self):
+        a = self.ear.dm("beta", "first")
+        time.sleep(0.002)
+        b = self.ear.dm("beta", "second")
+        n = self.go(self.door().one_pass())
+        self.assertEqual(n, 2)
+        self.assertEqual(self.sent, ["first", "second"])  # the solo granted sender speaks bare
+        self.assertEqual(os.listdir(self.ear.DISCORD_OUTBOX), [])
+        delivered = sorted(os.listdir(self.door_mod.DELIVERED))
+        self.assertTrue(delivered[0].endswith(f"-{a['id']}.json") and delivered[1].endswith(f"-{b['id']}.json"))
+
+    def test_door_refuses_tampered_and_revoked_outbox_files_without_sending(self):
+        rec = self.ear.dm("beta", "genuine")
+        path = os.path.join(self.ear.DISCORD_OUTBOX, os.listdir(self.ear.DISCORD_OUTBOX)[0])
+        rec["body"] = "forged"
+        with open(path, "w") as f:
+            json.dump(rec, f)
+        self.go(self.door().one_pass())
+        self.assertEqual(self.sent, [])
+        self.assertEqual(os.listdir(self.ear.DISCORD_OUTBOX), [])  # consumed, never sent
+        # a grant revoked after the note was written: the door is the last check
+        self.ear.dm("beta", "written while granted")
+        self.grant({"user_id": "881729836371046492", "senders": [], "wake": []})
+        self.go(self.door(cfg=self.ear.discord_config()).one_pass())
+        self.assertEqual(self.sent, [])
+
+    def test_send_failure_leaves_the_note_in_the_outbox(self):
+        async def broken(text):
+            raise RuntimeError("gateway down")
+        self.ear.dm("beta", "keep me")
+        door = self.door_mod.Door(broken, cfg=self.cfg)
+        self.go(door.one_pass())
+        self.assertEqual(len(os.listdir(self.ear.DISCORD_OUTBOX)), 1)
+
+    def test_multiple_granted_senders_are_named(self):
+        cfg = dict(self.cfg, senders=["beta", "gamma"])
+        self.grant(cfg)
+        self.ear.dm("gamma", "cell is fine")
+        self.go(self.door(cfg=cfg).one_pass())
+        self.assertEqual(self.sent, ["**gamma**\ncell is fine"])
+
+    def test_chunks_split_on_lines_under_the_limit(self):
+        text = "\n".join(["line %03d " % i + "y" * 90 for i in range(60)])
+        parts = self.door_mod.chunks(text)
+        self.assertTrue(all(len(p) <= 2000 for p in parts))
+        self.assertEqual("\n".join(parts), text)
+        self.assertEqual(self.door_mod.chunks("z" * 4500), ["z" * 2000, "z" * 2000, "z" * 500])
+        self.assertEqual(self.door_mod.chunks(""), [""])
+
+    # ---- the tee ---------------------------------------------------------
+    def test_alarms_and_asks_are_teed_once_from_pending_or_delivered(self):
+        alarm = self.ear.alarm("gamma", "cell down")
+        ask = self.ear.ask("beta", "push the tour to 3?", "no", 10)
+        door = self.door()
+        self.go(door.one_pass())
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("🔔 **alarm from gamma**\ncell down", self.sent)
+        self.assertTrue(any(s.startswith("❓ **beta asks**\npush the tour to 3?") and "default “no” in 10 min" in s for s in self.sent))
+        # the escalation daemon moves the files; a second pass carries nothing twice
+        esc_delivered = os.path.join(self.ear.ESCALATION, "delivered")
+        os.makedirs(esc_delivered, exist_ok=True)
+        for name in os.listdir(self.ear.ESCALATION):
+            if name.endswith(".json"):
+                os.replace(os.path.join(self.ear.ESCALATION, name), os.path.join(esc_delivered, name))
+        self.go(door.one_pass())
+        self.assertEqual(len(self.sent), 2)
+        # and a fresh door (restart) remembers what was carried
+        self.go(self.door().one_pass())
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn(ask["id"], self.door_mod.load_state()["asks"])
+        self.assertIn(alarm["id"], self.door_mod.load_state()["seen"])
+
+    def test_expired_and_unverified_bus_files_are_never_sent(self):
+        rec = self.ear.ask("beta", "stale?", "yes", 1)
+        path = os.path.join(self.ear.ESCALATION, [n for n in os.listdir(self.ear.ESCALATION) if n.endswith(".json")][0])
+        rec["deadline"] = time.time() - 1
+        with open(path, "w") as f:
+            json.dump(rec, f)
+        forged = self.ear.alarm("gamma", "real")
+        fpath = os.path.join(self.ear.ESCALATION, [n for n in os.listdir(self.ear.ESCALATION) if forged["id"] in n][0])
+        forged["body"] = "forged"
+        with open(fpath, "w") as f:
+            json.dump(forged, f)
+        self.go(self.door().one_pass())
+        self.assertEqual(self.sent, [])
+
+    # ---- inbound ---------------------------------------------------------
+    def test_her_reply_answers_the_open_ask_and_wakes_the_named_agents(self):
+        ask = self.ear.ask("beta", "tour at 3?", "no", 10)
+        door = self.door()
+        self.go(door.one_pass())
+        self.sent.clear()
+        out = self.go(door.inbound("881729836371046492", "yes, 3 works", message_id=777))
+        self.assertTrue(out["accepted"])
+        self.assertEqual(out["answered"], ask["id"])
+        self.assertEqual(out["rung"], ["beta"])
+        ans = self.ear.read_answer(ask["id"])
+        self.assertEqual((ans["answer"], ans["source"]), ("yes, 3 works", "discord"))
+        rows = list(self.ear.read_rings("beta"))
+        self.assertEqual(len(rows), 1)
+        line = rows[0][1]
+        self.assertEqual((line["from"], line["priority"], line["ref"]), ("discord", "wake", "discord:777"))
+        self.assertTrue(rows[0][2], "the door's ring is signed by the house")
+        self.assertIn("answered " + ask["id"], line["body"])
+        with open(self.door_mod.INBOX) as f:
+            inbox = [json.loads(l) for l in f]
+        self.assertEqual(inbox[0]["text"], "yes, 3 works")
+        self.assertEqual(inbox[0]["answered"], ask["id"])
+        self.assertTrue(self.sent and self.sent[0].startswith("✓"))
+        # a second reply has no open ask: recorded and rung, nothing answered twice
+        out2 = self.go(door.inbound("881729836371046492", "also buy milk", message_id=778))
+        self.assertIsNone(out2["answered"])
+        self.assertEqual(len(list(self.ear.read_rings("beta"))), 2)
+
+    def test_strangers_and_empty_messages_are_dropped(self):
+        door = self.door()
+        out = self.go(door.inbound("123", "hi", message_id=1))
+        self.assertFalse(out["accepted"])
+        out = self.go(door.inbound("881729836371046492", "   ", message_id=2))
+        self.assertFalse(out["accepted"])
+        self.assertFalse(os.path.exists(self.door_mod.INBOX))
+        self.assertEqual(list(self.ear.read_rings("beta")), [])
+        # no owner configured at all: everything is a stranger
+        door = self.door(cfg={"senders": ["beta"], "wake": ["beta"]})
+        out = self.go(door.inbound("881729836371046492", "hi", message_id=3))
+        self.assertFalse(out["accepted"])
+
+    def test_answered_ask_is_not_answered_again_by_the_next_reply(self):
+        ask = self.ear.ask("beta", "q?", "no", 10)
+        door = self.door()
+        self.go(door.one_pass())
+        self.ear.write_answer(ask["id"], "typed in the terminal", "terminal")
+        out = self.go(door.inbound("881729836371046492", "late reply", message_id=9))
+        self.assertIsNone(out["answered"])
+        self.assertEqual(self.ear.read_answer(ask["id"])["source"], "terminal")
+
+
+if __name__ == "__main__":
+    unittest.main()

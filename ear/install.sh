@@ -7,6 +7,9 @@
 # ~/.sophia/ear/bin, writes plists that point there, and (re)starts both jobs:
 #   ai.sophia.ear          the ring daemon (wake adapters)
 #   ai.sophia.escalation   Eschaton's bus (own process, own trust root)
+#   ai.sophia.discord      the Discord door (her second channel; needs the bot
+#                          token in the login keychain and ~/.sophia/discord/config.json;
+#                          without them it logs once a minute and waits)
 # Re-run after pulling changes. State in ~/.sophia/ear is never touched.
 set -euo pipefail
 
@@ -17,25 +20,35 @@ AGENTS="$HOME/Library/LaunchAgents"
 UID_="$(id -u)"
 
 mkdir -p "$BIN" "$AGENTS"
-for f in ear.py escalation.py ring-deliver.py ring-door.py ring_deliver_scope.py; do
+for f in ear.py escalation.py ring-deliver.py ring-door.py ring_deliver_scope.py discord_door.py; do
   install -m 0755 "$HERE/$f" "$BIN/$f"
 done
-for plist in ai.sophia.ear.plist ai.sophia.escalation.plist; do
-  sed "s#/Users/eschaton/Documents/GitHub/sophia-dispatch/ear/#$BIN/#g; s#/Users/eschaton/.sophia/ear/#$ROOT/#g" \
-    "$HERE/$plist" > "$AGENTS/$plist"
+
+# The Discord door runs from its own venv (discord.py pinned), built once here.
+DISCORD_ROOT="${DISCORD_ROOT:-$HOME/.sophia/discord}"
+mkdir -p "$DISCORD_ROOT"
+if [ ! -x "$DISCORD_ROOT/venv/bin/python" ]; then
+  uv venv --quiet "$DISCORD_ROOT/venv"
+fi
+uv pip install --quiet --python "$DISCORD_ROOT/venv/bin/python" "discord.py==2.7.1"
+
+JOBS="ai.sophia.ear ai.sophia.escalation ai.sophia.discord"
+for job in $JOBS; do
+  sed "s#/Users/eschaton/Documents/GitHub/sophia-dispatch/ear/#$BIN/#g; s#/Users/eschaton/.sophia/ear/#$ROOT/#g; s#/Users/eschaton/.sophia/discord/#$DISCORD_ROOT/#g" \
+    "$HERE/$job.plist" > "$AGENTS/$job.plist"
 done
-for job in ai.sophia.ear ai.sophia.escalation; do
+for job in $JOBS; do
   launchctl bootout "gui/$UID_/$job" 2>/dev/null || true
 done
 sleep 1
-for job in ai.sophia.ear ai.sophia.escalation; do
+for job in $JOBS; do
   launchctl bootstrap "gui/$UID_" "$AGENTS/$job.plist"
 done
 n=0
 until [ "$(launchctl print "gui/$UID_/ai.sophia.escalation" 2>/dev/null | grep -c 'state = running')" = "1" ] || [ $n -ge 20 ]; do
   sleep 1; n=$((n+1))
 done
-for job in ai.sophia.ear ai.sophia.escalation; do
+for job in $JOBS; do
   printf '%s: %s\n' "$job" "$(launchctl print "gui/$UID_/$job" | grep -E 'state =' | tr -s '\t ' ' ')"
 done
 printf 'installed %s -> %s\n' "$HERE" "$BIN"

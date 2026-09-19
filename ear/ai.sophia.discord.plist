@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.sophia.discord</string>
+  <!-- The Discord door: a venv under ~/.sophia/discord (install.sh makes it) so
+       launchd never depends on a project tree it cannot read (TCC). -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/eschaton/.sophia/discord/venv/bin/python</string>
+    <string>/Users/eschaton/.sophia/ear/bin/discord_door.py</string>
+    <string>daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/eschaton/.sophia/discord/daemon.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/eschaton/.sophia/discord/daemon.log</string>
+</dict>
+</plist>

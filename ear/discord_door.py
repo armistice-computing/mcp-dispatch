@@ -1,0 +1,395 @@
+#!/usr/bin/env python3
+"""The Discord door — Eschaton's second channel (Beta, 2026-09-19; part of the Ear).
+
+Design of record: graph doc beta-discord-gateway-v0-plan-2026-09-19. The Ear
+already has her channel: alarm() and ask() write signed files to the escalation
+bus and a separate daemon delivers them by macOS notification. This is the
+other channel that daemon's own description promised: a Discord bot that DMs
+her, and reads what she DMs back. Three kinds of message reach her, no more:
+
+  dm      a note in an agent's voice (ear.dm → outbox/). Discord only, no siren.
+  ask     a question with a timed default, teed off the escalation bus; her
+          reply here writes the same answer file the notification would.
+  alarm   teed off the escalation bus; the notification still fires on its own.
+
+What she sends back is appended to inbox.jsonl (the record), answers the open
+ask if there is one, and rings the agents named in her config with a `wake`
+so a sleeping secretary hears her within a second. Anything not from her
+Discord user id is dropped on the floor and logged. The door holds the bot
+token (macOS keychain, never a file); no agent session ever sees it.
+
+Runtime state under ~/.sophia/discord/:
+  config.json      HER grant: {"user_id": <her Discord id>, "senders": [agents
+                   allowed to dm], "wake": [agents rung when she replies]}
+  outbox/          signed dm records written by ear.dm(); moved to delivered/
+  delivered/       every record the door carried, for the log
+  inbox.jsonl      one line per message she sent, newest last
+  state.json       ids already carried off the escalation bus; open asks
+  door.log / daemon.log
+
+Run:  python3 ear/discord_door.py daemon
+      python3 ear/discord_door.py send "one message, then exit"   (the first handshake)
+      python3 ear/discord_door.py status
+"""
+import asyncio
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ear  # noqa: E402
+
+DISCORD = ear.DISCORD
+OUTBOX = ear.DISCORD_OUTBOX
+DELIVERED = os.path.join(DISCORD, "delivered")
+INBOX = os.path.join(DISCORD, "inbox.jsonl")
+STATE = os.path.join(DISCORD, "state.json")
+LOG = os.path.join(DISCORD, "door.log")
+ESCALATION = ear.ESCALATION
+ESC_DELIVERED = os.path.join(ESCALATION, "delivered")
+POLL_S = 1.0
+CHUNK = 2000  # Discord's hard limit per message
+SEEN_KEEP = 2000
+TOKEN_ACCOUNT, TOKEN_SERVICE = "sophia", "sophia-discord-bot"
+NO_TOKEN_RETRY_S = 60.0
+
+
+def log(msg):
+    try:
+        os.makedirs(DISCORD, exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+def token():
+    """The bot token: an env override for tests, else the login keychain
+    (`security add-generic-password -a sophia -s sophia-discord-bot -w …`).
+    Never a file under this tree."""
+    env = os.environ.get("EAR_DISCORD_TOKEN", "").strip()
+    if env:
+        return env
+    try:
+        out = subprocess.run(["/usr/bin/security", "find-generic-password", "-a", TOKEN_ACCOUNT,
+                              "-s", TOKEN_SERVICE, "-w"], capture_output=True, text=True, timeout=15)
+        return out.stdout.strip() if out.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+        if not isinstance(st, dict):
+            raise ValueError
+    except Exception:
+        st = {}
+    st.setdefault("seen", [])
+    st.setdefault("asks", {})
+    return st
+
+
+def save_state(st):
+    os.makedirs(DISCORD, exist_ok=True)
+    st["seen"] = st["seen"][-SEEN_KEEP:]
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def chunks(text, size=CHUNK):
+    """Split at line breaks under the limit; a single line longer than the
+    limit is cut hard."""
+    out = []
+    rest = str(text or "")
+    while len(rest) > size:
+        cut = rest.rfind("\n", 0, size)
+        if cut <= 0:
+            cut = size
+        out.append(rest[:cut].rstrip("\n"))
+        rest = rest[cut:].lstrip("\n")
+    if rest or not out:
+        out.append(rest)
+    return out
+
+
+def _verified(rec):
+    """Strip the bus's own extras before checking the signature (same rule as
+    the escalation daemon)."""
+    extra = {"kind", "channel", "default", "minutes", "deadline"}
+    return ear.verify({k: v for k, v in rec.items() if k not in extra})
+
+
+class Door:
+    """The part with no Discord in it, so it can be tested with a fake sender.
+    `send` is an async callable taking one string (chunking happens here)."""
+
+    def __init__(self, send, cfg=None, now=None):
+        self._send = send
+        self.cfg = ear.discord_config() if cfg is None else cfg
+        self.now = now or time.time
+        self.state = load_state()
+
+    # ---- rendering -----------------------------------------------------
+    def render(self, rec, verified):
+        who = rec.get("from", "?")
+        tag = "" if verified else " (UNVERIFIED)"
+        kind = rec.get("kind")
+        body = rec.get("body", "")
+        if kind == "dm":
+            senders = [str(s).lower() for s in (self.cfg.get("senders") or [])]
+            solo = senders == [str(who).lower()]
+            return body if (solo and verified) else f"**{who}{tag}**\n{body}"
+        if kind == "ask":
+            return (f"❓ **{who} asks{tag}**\n{body}\n"
+                    f"_default “{rec.get('default', '')}” in {rec.get('minutes', '?')} min — reply here or in the notification_")
+        return f"🔔 **alarm from {who}{tag}**\n{body}"
+
+    async def send(self, text):
+        for part in chunks(text):
+            await self._send(part)
+
+    # ---- outbound ------------------------------------------------------
+    async def drain_outbox(self):
+        carried = 0
+        os.makedirs(DELIVERED, exist_ok=True)
+        for path in sorted(glob.glob(os.path.join(OUTBOX, "*.json"))):
+            try:
+                with open(path) as f:
+                    rec = json.load(f)
+            except Exception as e:
+                log(f"unreadable {os.path.basename(path)}: {e!r}")
+                continue
+            verified = _verified(rec)
+            if not verified:
+                log(f"REFUSED unverified dm {rec.get('id', '?')} from {rec.get('from', '?')}")
+                shutil.move(path, os.path.join(DELIVERED, os.path.basename(path)))
+                continue
+            if not ear.dm_granted(rec.get("from", ""), self.cfg):
+                # the grant can change after the file was written; the door is the last check
+                log(f"REFUSED dm {rec.get('id', '?')}: {rec.get('from', '?')} is not in the grant")
+                shutil.move(path, os.path.join(DELIVERED, os.path.basename(path)))
+                continue
+            try:
+                await self.send(self.render(rec, True))
+            except Exception as e:
+                log(f"FAILED dm {rec.get('id', '?')}: {e!r} (left in outbox)")
+                return carried
+            shutil.move(path, os.path.join(DELIVERED, os.path.basename(path)))
+            log(f"carried dm {rec['id']} from {rec.get('from', '?')} ({len(rec.get('body', ''))} chars)")
+            carried += 1
+        return carried
+
+    async def tee_escalation(self):
+        """Alarms and asks reach Discord too. Read both the pending directory
+        and the escalation daemon's delivered/ so a file that daemon moved
+        before we saw it is still carried once (ids dedupe). The notification
+        path is untouched: this is a tee, not a replacement."""
+        carried = 0
+        seen = set(self.state["seen"])
+        paths = sorted(glob.glob(os.path.join(ESCALATION, "*.json")) + glob.glob(os.path.join(ESC_DELIVERED, "*.json")))
+        for path in paths:
+            try:
+                with open(path) as f:
+                    rec = json.load(f)
+            except Exception:
+                continue
+            rid = rec.get("id")
+            if not rid or rid in seen:
+                continue
+            kind = rec.get("kind")
+            if kind not in ("ask", "alarm"):
+                continue
+            verified = _verified(rec)
+            if not verified:
+                log(f"skipped unverified {kind} {rid}")
+                seen.add(rid)
+                continue
+            if kind == "ask" and float(rec.get("deadline", 0)) <= self.now():
+                seen.add(rid)  # already decided by its default; never ask a dead question
+                continue
+            try:
+                await self.send(self.render(rec, True))
+            except Exception as e:
+                log(f"FAILED {kind} {rid}: {e!r} (will retry)")
+                break
+            seen.add(rid)
+            if kind == "ask":
+                self.state["asks"][rid] = {"from": rec.get("from"), "deadline": rec.get("deadline"),
+                                           "default": rec.get("default"), "body": rec.get("body", "")}
+            log(f"carried {kind} {rid} from {rec.get('from', '?')}")
+            carried += 1
+        self.state["seen"] = [i for i in self.state["seen"] if i in seen] + [i for i in seen if i not in self.state["seen"]]
+        return carried
+
+    def open_ask(self):
+        """The newest ask whose deadline is ahead and which nobody answered yet."""
+        now = self.now()
+        live = []
+        for rid, a in list(self.state["asks"].items()):
+            if float(a.get("deadline") or 0) <= now:
+                self.state["asks"].pop(rid, None)
+                continue
+            if ear.read_answer(rid) is None:
+                live.append((float(a.get("deadline") or 0), rid, a))
+        if not live:
+            return None
+        live.sort()
+        _, rid, a = live[-1]
+        return rid, a
+
+    # ---- inbound -------------------------------------------------------
+    async def inbound(self, author_id, text, message_id=None):
+        """One message from Discord. Only hers counts; it is recorded, answers
+        an open ask if there is one, and wakes the agents she named."""
+        owner = str(self.cfg.get("user_id") or "")
+        if not owner or str(author_id) != owner:
+            log(f"dropped message from {author_id} (not the owner)")
+            return {"accepted": False}
+        text = str(text or "").strip()
+        if not text:
+            return {"accepted": False}
+        rec = {"id": f"discord:{message_id}" if message_id is not None else f"discord:{int(self.now() * 1000)}",
+               "ts": round(self.now(), 3), "from": "eschaton", "text": text[:4000], "answered": None}
+        ask = self.open_ask()
+        if ask is not None:
+            rid, a = ask
+            ear.write_answer(rid, text, "discord")
+            rec["answered"] = rid
+            self.state["asks"].pop(rid, None)
+            log(f"ask {rid} answered on Discord")
+        os.makedirs(DISCORD, exist_ok=True)
+        with open(INBOX, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        rung = []
+        for agent in self.cfg.get("wake") or []:
+            try:
+                body = ear.preview(("answered " + rec["answered"] + ": " if rec["answered"] else "Eschaton on Discord: ") + text)
+                ear.ring(agent, "discord", body, "wake", ref=rec["id"])
+                rung.append(agent)
+            except Exception as e:
+                log(f"ring {agent} failed: {e!r}")
+        if rec["answered"]:
+            try:
+                await self.send(f"✓ that answered {self.state.get('asks', {}).get(rec['answered'], {}).get('from') or ask[1].get('from', '?')}'s question")
+            except Exception:
+                pass
+        return {"accepted": True, "answered": rec["answered"], "rung": rung, "id": rec["id"]}
+
+    async def one_pass(self):
+        n = await self.drain_outbox()
+        n += await self.tee_escalation()
+        save_state(self.state)
+        return n
+
+
+# ---- the Discord side ---------------------------------------------------
+
+def _client(cfg):
+    import discord  # only the daemon needs it; tests never import it
+    intents = discord.Intents.default()  # DMs need no privileged intent
+    return discord, discord.Client(intents=intents)
+
+
+def run_daemon():
+    cfg = ear.discord_config()
+    if not cfg.get("user_id"):
+        log(f"no user_id in {ear.DISCORD_CONFIG}; the door stays shut")
+        time.sleep(NO_TOKEN_RETRY_S)
+        return 2
+    tok = token()
+    if not tok:
+        log("no bot token in the keychain; the door stays shut (retry in 60s)")
+        time.sleep(NO_TOKEN_RETRY_S)
+        return 2
+    discord, client = _client(cfg)
+    door = {"d": None}
+
+    @client.event
+    async def on_ready():
+        if door["d"] is not None:
+            return  # reconnect, not a fresh start
+        user = await client.fetch_user(int(cfg["user_id"]))
+
+        async def send(text):
+            await user.send(text)
+
+        door["d"] = Door(send, cfg)
+        log(f"door open as {client.user} for user {user.id}")
+
+        async def loop():
+            while True:
+                try:
+                    await door["d"].one_pass()
+                except Exception as e:
+                    log(f"pass failed: {e!r}")
+                await asyncio.sleep(POLL_S)
+        client.loop.create_task(loop())
+
+    @client.event
+    async def on_message(message):
+        if door["d"] is None or client.user is None or message.author.id == client.user.id:
+            return
+        if message.guild is not None:
+            return  # DMs only; the guild is just the room the bot has to share with her
+        try:
+            await door["d"].inbound(message.author.id, message.content, message.id)
+        except Exception as e:
+            log(f"inbound failed: {e!r}")
+
+    client.run(tok, log_handler=None)
+    return 0
+
+
+def run_send_once(text):
+    """The first handshake: log in, DM once, exit. No state, no tee."""
+    cfg = ear.discord_config()
+    tok = token()
+    if not cfg.get("user_id") or not tok:
+        print("need config.json user_id and a keychain token", file=sys.stderr)
+        return 2
+    discord, client = _client(cfg)
+
+    @client.event
+    async def on_ready():
+        try:
+            user = await client.fetch_user(int(cfg["user_id"]))
+            for part in chunks(text):
+                await user.send(part)
+            print(f"sent to {user} as {client.user}")
+        finally:
+            await client.close()
+
+    client.run(tok, log_handler=None)
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "daemon":
+        while True:
+            rc = run_daemon()
+            if rc == 0:
+                return 0
+    if cmd == "send":
+        return run_send_once(" ".join(rest))
+    if cmd == "status":
+        st = load_state()
+        print(json.dumps({"dir": DISCORD, "config": ear.discord_config(), "token": bool(token()),
+                          "outbox": len(glob.glob(os.path.join(OUTBOX, "*.json"))),
+                          "seen": len(st["seen"]), "open_asks": list(st["asks"])}, indent=1))
+        return 0
+    print(f"unknown command {cmd}", file=sys.stderr); return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

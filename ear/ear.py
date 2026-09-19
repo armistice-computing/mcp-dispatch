@@ -47,6 +47,7 @@ Registry fields (registry/<agent>.json, the agent's own word):
 Run:  python3 ear/ear.py daemon
       python3 ear/ear.py ring --to epsilon --from gamma --priority wake --ref msg-x "preview"
       python3 ear/ear.py alarm --from gamma "short, punchy, for her"
+      python3 ear/ear.py dm --from beta "a note for her phone (Discord door; granted senders only)"
       python3 ear/ear.py status
 """
 import fcntl
@@ -82,6 +83,14 @@ ASK_MAX_MINUTES = 240
 ALARMS_PER_HOUR = 3   # a bus she cannot silence stays quiet enough to be believed
 RESUME_COOLDOWN_S = 90  # one resume per sleeper until its session can register
 ANSWERS = os.path.join(ROOT, "answers")
+# The Discord door (Beta, 2026-09-19): Eschaton's second channel. dm() writes a
+# signed note to the outbox; the door daemon (discord_door.py, its own launchd
+# job) carries it, and also tees alarms and asks off the escalation bus.
+DISCORD = os.environ.get("EAR_DISCORD_DIR") or os.path.join(HOME, ".sophia", "discord")
+DISCORD_OUTBOX = os.path.join(DISCORD, "outbox")
+DISCORD_CONFIG = os.path.join(DISCORD, "config.json")
+DM_MAX = 1900  # under Discord's 2000-char message limit, room for a header
+DM_CHANNELS = ("discord",)
 SLEEPERS = os.path.join(ROOT, "sleepers")
 CLAUDE_SESSIONS = os.environ.get("EAR_CLAUDE_SESSIONS") or os.path.join(HOME, ".claude", "sessions")
 CLAUDE_PROJECTS = os.environ.get("EAR_CLAUDE_PROJECTS") or os.path.join(HOME, ".claude", "projects")
@@ -92,7 +101,7 @@ HUMAN = "ESCHATON"  # the one voice a ring must never pass for
 
 
 def ensure_dirs():
-    for d in (ROOT, RINGS, REGISTRY, DELIVERED, ESCALATION, ANSWERS, SLEEPERS):
+    for d in (ROOT, RINGS, REGISTRY, DELIVERED, ESCALATION, ANSWERS, SLEEPERS, DISCORD_OUTBOX):
         os.makedirs(d, exist_ok=True)
 
 
@@ -224,6 +233,62 @@ def ask(frm, question, default, minutes, ref=None):
     path = os.path.join(ESCALATION, f"{int(rec['ts'] * 1000)}-{rec['id']}.json")
     with open(path, "w") as f:
         json.dump(rec, f)
+    return rec
+
+
+def clean_dm(body):
+    """A dm keeps its line breaks (she reads it on a phone; a brief is a list),
+    collapses runs of spaces inside a line, and is bounded."""
+    lines = [" ".join(line.split()) for line in str(body or "").splitlines()]
+    text = "\n".join(lines).strip()
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
+    return text[:DM_MAX]
+
+
+def discord_config():
+    """Eschaton's grant file — her word, not the agent's: {"user_id": <her Discord
+    id>, "senders": ["beta"], "wake": ["beta"]}. Absent or unreadable means
+    nothing is granted and nothing is sent; a model result is never permission."""
+    try:
+        with open(DISCORD_CONFIG) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def dm_granted(agent, cfg=None):
+    cfg = discord_config() if cfg is None else cfg
+    senders = cfg.get("senders") if isinstance(cfg.get("senders"), list) else []
+    return _name(agent) in [str(s).strip().lower() for s in senders]
+
+
+def dm(frm, message, channel="discord", ref=None):
+    """A note for Eschaton on the channel she reads away from the machine. Not
+    an alarm (no siren, no notification) and not a ring (not about mail): her
+    own message, in the sender's voice. The caller writes the signed outbox
+    file directly; the door daemon carries it. Refused, never queued, when the
+    sender is not in her grant."""
+    frm = _name(frm)
+    if channel not in DM_CHANNELS:
+        raise ValueError(f"unknown dm channel {channel!r}; doors today: {', '.join(DM_CHANNELS)}")
+    if not dm_granted(frm):
+        raise PermissionError(f"dm is not granted to {frm}: the grant is Eschaton's, in {DISCORD_CONFIG}")
+    body = clean_dm(message)
+    if not body:
+        raise ValueError("a dm needs a message for Eschaton")
+    ensure_dirs()
+    rec = {"id": secrets.token_hex(6), "to": "eschaton", "from": frm, "ts": round(time.time(), 3),
+           "priority": "dm", "body": body, "ref": (ref or None)}
+    rec["sig"] = sign(rec)
+    rec["kind"] = "dm"
+    rec["channel"] = channel
+    path = os.path.join(DISCORD_OUTBOX, f"{int(rec['ts'] * 1000)}-{rec['id']}.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f, ensure_ascii=False)
+    os.replace(tmp, path)
     return rec
 
 
@@ -801,6 +866,11 @@ def main(argv):
         print(json.dumps(ask(frm, " ".join(body), default, minutes))); return 0
     if cmd == "answer":
         print(json.dumps(write_answer(rest[0], " ".join(rest[1:]), "cli"))); return 0
+    if cmd == "dm":
+        frm = rest[rest.index("--from") + 1] if "--from" in rest else "unknown"
+        ref = rest[rest.index("--ref") + 1] if "--ref" in rest else None
+        body = [w for i, w in enumerate(rest) if w not in ("--from", "--ref") and (i == 0 or rest[i - 1] not in ("--from", "--ref"))]
+        print(json.dumps(dm(frm, " ".join(body), "discord", ref))); return 0
     if cmd == "status":
         st = load_state()
         print(json.dumps({"root": ROOT, "offsets": st["offsets"],

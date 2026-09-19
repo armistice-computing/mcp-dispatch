@@ -1180,6 +1180,32 @@ def alarm_tool(message: str, ref: Optional[str] = None) -> dict:
 
 
 @mcp.tool(
+    name="dm",
+    description=(
+        "Send Eschaton a direct message where she actually is (Discord today; "
+        "`channel` names the door). Not an alarm and not a ring: a note in her "
+        "pocket, in your own voice — a reminder, a morning brief, a question she "
+        "can answer whenever. It rides the Discord door daemon; if the door is "
+        "down the note waits in the outbox and arrives when it is back. Granted "
+        "per agent by Eschaton (senders in ~/.sophia/discord/config.json): an "
+        "ungranted caller gets a refusal, never a send. Up to 1900 chars, line "
+        "breaks kept. Need an answer by a deadline? ask(). Must a human know "
+        "NOW? alarm(). Everything else that is for her and can wait for her "
+        "phone: dm()."
+    ),
+)
+def dm_tool(message: str, channel: str = "discord", ref: Optional[str] = None) -> dict:
+    """Write one signed note to the Discord door's outbox."""
+    ear = _ear_module()
+    try:
+        rec = ear.dm(AGENT_ID, message, channel, ref)
+    except PermissionError as e:
+        return _with_pending({"sent": False, "from": AGENT_ID, "error": str(e)})
+    return _with_pending({"sent": True, "id": rec["id"], "to": "eschaton", "from": AGENT_ID,
+                          "channel": channel, "chars": len(rec["body"]), "ref": ref})
+
+
+@mcp.tool(
     name="peek",
     description=(
         "Read incoming messages without deleting them. "
