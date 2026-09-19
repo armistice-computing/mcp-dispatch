@@ -126,7 +126,7 @@ class EarTests(unittest.TestCase):
         self.register("beta", harness="codex", thread="override")
         self.assertEqual(self.ear.recipe("beta")["thread"], "override")
 
-    def test_hook_labels_and_skips_what_the_daemon_already_delivered(self):
+    def test_hook_labels_every_ring_and_a_wake_is_also_a_knock(self):
         self.ear.one_pass()
         self.register("epsilon", harness="codex", thread="t-1")
         env = dict(os.environ)
@@ -147,7 +147,7 @@ class EarTests(unittest.TestCase):
         self.assertIn("knock from gamma · verified · ring", out)
         self.assertIn("dispatch msg-2", out)
         self.assertIn("UNVERIFIED", out)
-        self.assertNotIn(woke["id"], out, "the wake already arrived as a queued notice")
+        self.assertIn(woke["id"], out, "a wake is a knock plus a push: the hook delivers it too, same id")
         self.assertEqual(run({"session_id": "sess-1"}), "", "nothing arrives twice")
 
     def test_queued_is_not_woken_until_codex_drains_it(self):

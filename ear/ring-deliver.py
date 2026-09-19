@@ -5,9 +5,10 @@ Same plumbing as the Cantor's hum-deliver.py: resolve which agent this session
 is, keep a per-session offset marker, emit an envelope. Differences: every line
 is signature-checked and labelled verified / UNVERIFIED (a line typed at the
 keyboard or written without the secret is shown, but named for what it is);
-rings the daemon already delivered by a wake adapter (codex queue) are skipped
-so nothing arrives twice; and the first ring a session hears carries the one
-sentence that explains what a ring is.
+a wake is a knock plus a push, so a ring the daemon already pushed (codex
+queue) is delivered here too — same id, harmless twice (Eschaton, 9/18);
+and the first ring a session hears carries the one sentence that explains
+what a ring is.
 
 Hooks: UserPromptSubmit and PostToolUse on Claude Code (plain stdout), the same
 on Codex with --envelope --agent epsilon.
@@ -70,13 +71,9 @@ def main():
         with open(marker_path, "w") as f:
             json.dump(marker, f)
         return
-    delivered = ear.load_state().get("delivered", {})
     shown, offset = [], marker["offset"]
     for pos, line, verified in ear.read_rings(agent, marker["offset"]):
         offset = pos
-        rec = delivered.get(line.get("id"))
-        if rec and rec.get("via") == "codex-queue":
-            continue  # already in the agent's own input as a queued notice
         shown.append((line, verified))
     if offset != marker["offset"]:
         marker["offset"] = offset
