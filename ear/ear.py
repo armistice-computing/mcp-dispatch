@@ -545,7 +545,8 @@ def resume_sleeper(agent, rec, line, verified):
     if rec.get("harness") == "codex" and rec.get("thread"):
         if codex_thread_live(rec["thread"]):
             return False, "codex thread is live; the queue delivers instead"
-        pid = _spawn_detached([CODEX_BIN, "exec", "resume", rec["thread"], text], HOME, logpath)
+        # flags go before the subcommand (Beta, 9/8); the trust check would otherwise refuse a bare cwd
+        pid = _spawn_detached([CODEX_BIN, "exec", "--skip-git-repo-check", "resume", rec["thread"], text], HOME, logpath)
         return True, f"codex exec resume {rec['thread'][:8]} (pid {pid}, log {os.path.basename(logpath)})"
     return False, "no resumable recipe"
 
