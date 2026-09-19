@@ -944,7 +944,8 @@ mcp = FastMCP("dispatch", instructions=_instructions)
         "must_read=true prevents auto-expiry. "
         "ring='knock' also rings the recipient's doorbell (the Ear): a signed one-line "
         "pointer at this message, delivered at their next tool boundary or prompt; "
-        "ring='wake' also wakes an idle session where the harness allows (Codex today). "
+        "ring='wake' also wakes an idle session now (Claude: its inbox socket, arriving as a "
+        "peer message; Codex: a queued notice). "
         "A ring is a bell, never the mail: the recipient fetches this message before acting. "
         "Returns confirmation plus any pending messages for you."
     ),
@@ -1021,7 +1022,7 @@ def _find_message(message_id: str) -> Optional[dict]:
         "Ring again about mail that already exists (the Ear). Pass the id of a message "
         "you sent; its recipient gets a signed one-line pointer at it. priority 'knock' "
         "(default) lands at their next tool boundary or prompt; 'wake' also wakes an idle "
-        "session where the harness allows (Codex today). Prefer dispatch(..., ring=) when "
+        "session now (Claude inbox socket or Codex queue). Prefer dispatch(..., ring=) when "
         "sending new mail; use this only when a message is still unread and cannot wait. "
         "Never rings the human — that is alarm()."
     ),

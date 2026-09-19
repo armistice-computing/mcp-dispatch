@@ -263,6 +263,41 @@ class EarTests(unittest.TestCase):
                                capture_output=True, text=True, env=env).stdout
         self.assertEqual(again, "")
 
+    def test_claude_wake_posts_a_user_frame_to_the_live_inbox(self):
+        import socket, threading
+        sock_path = os.path.join(self.td.name, "in.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind(sock_path); srv.listen(1)
+        got = {}
+        def accept():
+            conn, _ = srv.accept(); conn.settimeout(3); data = b""
+            try:
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk: break
+                    data += chunk
+            except socket.timeout: pass
+            got["data"] = data; conn.close()
+        threading.Thread(target=accept, daemon=True).start()
+        sessions = os.path.join(self.td.name, "sessions"); os.makedirs(sessions, exist_ok=True)
+        with open(os.path.join(sessions, "4242.json"), "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": "s-live", "messagingSocketPath": sock_path}, f)
+        self.ear.CLAUDE_SESSIONS = sessions
+        self.ear.one_pass()
+        self.register("beta", harness="claude", session_id="s-live")
+        line = self.ear.ring("beta", "gamma", "review waiting", "wake", ref="msg-8")
+        self.ear.one_pass()
+        for _ in range(30):
+            if "data" in got: break
+            import time as _t; _t.sleep(0.1)
+        lines = got["data"].decode().splitlines()
+        self.assertEqual(len(lines), 1, "one frame, no auth line")
+        frame = json.loads(lines[0])
+        self.assertEqual(frame["type"], "user"); self.assertEqual(frame["message"]["role"], "user")
+        self.assertIn("EAR PEER NOTICE FROM GAMMA, NOT ESCHATON", frame["message"]["content"])
+        self.assertIn("dispatch msg-8", frame["message"]["content"])
+        self.assertEqual(self.ear.load_state()["delivered"][line["id"]]["via"], "claude-inbox")
+        self.assertEqual(self.calls_made(), [], "not codex")
+
 
 if __name__ == "__main__":
     unittest.main()

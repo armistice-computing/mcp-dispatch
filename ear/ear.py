@@ -19,11 +19,15 @@ Runtime state, all under ~/.sophia/ear/ (code lives in mcp-dispatch/ear/):
 Two tiers, which are delivery methods, not urgency labels:
   knock    the line is appended; the receiving hook delivers it at the agent's
            next tool boundary or prompt (piggyback)
-  wake     also woken now: Codex via `codex queue` (measured 9/18: opens a turn
+  wake     also woken now. Codex: `codex queue` (measured 9/18: opens a turn
            on an idle session after a completed turn, never touches a typed
            draft; after an interrupted turn it waits for the next completed
-           turn); Claude has no external wake yet (peer socket needs a
-           per-session key) — the hook delivers at the next boundary
+           turn). Claude: the session's inbox socket (/tmp/cc-socks/<pid>.sock,
+           documented; frame = optional auth line + {"type":"user","message":
+           {"role":"user","content":…}}; measured 9/19: arrives mid-turn as a
+           peer message and opens a turn when idle). Either way the hook also
+           delivers the same ring at the next boundary (a wake is a knock plus
+           a push).
 
 Alarms are not a tier. alarm(frm, message) is Eschaton's own channel: its own
 message, written straight to ~/.sophia/escalation/ for the escalation daemon
@@ -464,6 +468,53 @@ def codex_queue_pending(queue_id):
 _PRIMED = False
 
 
+def claude_session_record(session_id):
+    """The live daemon record for a session (pid alive), else None."""
+    import glob
+    for p in glob.glob(os.path.join(CLAUDE_SESSIONS, "*.json")):
+        try:
+            with open(p) as f:
+                meta = json.load(f)
+        except Exception:
+            continue
+        if meta.get("sessionId") != session_id:
+            continue
+        try:
+            os.kill(int(meta.get("pid") or 0), 0)
+        except Exception:
+            continue
+        return meta
+    return None
+
+
+def deliver_claude_socket(rec, line, verified):
+    """Post the notice into a live Claude session's inbox socket. Claude Code
+    treats it as a peer message: read between tool calls mid-turn, a new turn
+    when idle, never as the human's voice."""
+    meta = claude_session_record(rec["session_id"])
+    if not meta:
+        return False, "no live session record"
+    path = meta.get("messagingSocketPath")
+    if not path or not os.path.exists(path):
+        return False, "session has no inbox socket"
+    import socket
+    # No auth line: it is optional on macOS/Linux, and the per-session token is
+    # exported only to the session's own children (the .key file beside the
+    # record is not it — measured 9/19). A session that bypasses permission
+    # prompts will hold an unverified peer message for approval; the hook
+    # still delivers the same ring at its next boundary.
+    frames = [json.dumps({"type": "user", "message": {"role": "user", "content": notice(line, verified)}})]
+    try:
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(5)
+        c.connect(path)
+        c.sendall(("\n".join(frames) + "\n").encode())
+        c.close()
+    except OSError as e:
+        return False, f"socket write failed: {e}"
+    return True, f"inbox {os.path.basename(path)} (pid {meta.get('pid')})"
+
+
 def claude_session_live(session_id):
     """A live Claude Code process holds this session (its daemon record's pid is alive)."""
     import glob
@@ -579,7 +630,11 @@ def one_pass(now=None):
                         rec["via"] = "refused-unverified"
                     else:
                         r = recipe(agent)
-                        if r and r.get("sleeper") and (
+                        if r and r.get("harness") == "claude" and r.get("session_id") and claude_session_live(r["session_id"]):
+                            ok, info = deliver_claude_socket(r, line, verified)
+                            rec["via"] = "claude-inbox" if ok else None
+                            log(f"{'woke' if ok else 'FAILED to wake'} {agent} via claude inbox ({r.get('source', 'registry')}): {info}")
+                        elif r and r.get("sleeper") and (
                                 (r.get("harness") == "claude" and r.get("session_id") and not claude_session_live(r["session_id"]))
                                 or (r.get("harness") == "codex" and r.get("thread") and not codex_thread_live(r["thread"]))):
                             ok, info = resume_sleeper(agent, r, line, verified)
