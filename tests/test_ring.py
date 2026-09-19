@@ -1,4 +1,5 @@
-"""ring(): dispatch writes one signed line into the Ear; the Ear delivers it."""
+"""The Ear on dispatch: dispatch(ring=) sends and rings in one act; ring(message_id)
+rings again about existing mail; alarm() is Eschaton's own channel."""
 from __future__ import annotations
 
 import json
@@ -7,20 +8,13 @@ from pathlib import Path
 
 import pytest
 
-EAR_SRC = Path("~/.sophia/ear/ear.py").expanduser()
 
-
-def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: str = "gamma"):
     monkeypatch.setenv("MCP_DISPATCH_DIR", str(tmp_path / "dispatch"))
-    monkeypatch.setenv("MCP_DISPATCH_AGENT_ID", "gamma")
+    monkeypatch.setenv("MCP_DISPATCH_AGENT_ID", agent)
     monkeypatch.setenv("MCP_DISPATCH_NO_WATCH", "1")
     monkeypatch.setenv("MCP_DISPATCH_CLAUDE_SESSIONS", str(tmp_path / "sessions"))
-    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "sess-gamma")
-    # a private Ear for the test: the real module, an isolated root
-    ear_home = tmp_path / "ear-home"
-    ear_home.mkdir()
-    (ear_home / "ear.py").write_text(EAR_SRC.read_text())
-    monkeypatch.setenv("EAR_HOME", str(ear_home))
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", f"sess-{agent}")
     monkeypatch.setenv("EAR_ROOT", str(tmp_path / "ear"))
     monkeypatch.setenv("EAR_ESCALATION_DIR", str(tmp_path / "escalation"))
     sys.modules.pop("server", None)
@@ -33,27 +27,62 @@ def _load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return srv
 
 
-@pytest.mark.skipif(not EAR_SRC.exists(), reason="the Ear is not installed on this machine")
-def test_ring_writes_a_signed_line_for_the_target(tmp_path, monkeypatch):
+def _rings(tmp_path: Path, agent: str) -> list[dict]:
+    path = tmp_path / "ear" / "rings" / f"{agent}.ring"
+    if not path.exists():
+        return []
+    return [json.loads(l) for l in path.read_text().splitlines()]
+
+
+def test_dispatch_with_ring_sends_the_mail_and_rings_about_it(tmp_path, monkeypatch):
     srv = _load(tmp_path, monkeypatch)
-    out = srv.ring_tool("epsilon", "review waiting on thread x", "knock", ref="msg-1")
-    assert out["rung"] is True and out["to"] == "epsilon" and out["from"] == "gamma"
-    ring_file = tmp_path / "ear" / "rings" / "epsilon.ring"
-    lines = [json.loads(l) for l in ring_file.read_text().splitlines()]
+    long = "Review waiting on thread x: " + "the details go on for a while " * 10
+    out = srv.dispatch_tool(long, target="epsilon", ring="knock")
+    assert out["sent"] and out["rings"][0]["to"] == "epsilon"
+    lines = _rings(tmp_path, "epsilon")
     assert len(lines) == 1
     line = lines[0]
-    assert line["id"] == out["id"] and line["ref"] == "msg-1" and line["priority"] == "knock"
-    ear = srv._ear_module()
-    assert ear.verify(line)
+    assert line["ref"] == out["id"] and line["priority"] == "knock" and line["from"] == "gamma"
+    assert line["body"].startswith("Review waiting on thread x:") and line["body"].endswith("…")
+    assert len(line["body"]) <= srv._ear_module().PREVIEW_CHARS + 1
+    assert srv._ear_module().verify(line)
 
 
-@pytest.mark.skipif(not EAR_SRC.exists(), reason="the Ear is not installed on this machine")
-def test_ring_refuses_broadcast_self_and_whisper(tmp_path, monkeypatch):
+def test_dispatch_to_all_with_ring_rings_every_other_agent(tmp_path, monkeypatch):
     srv = _load(tmp_path, monkeypatch)
+    for a in ("alpha", "beta", "epsilon"):
+        (srv.DISPATCH_DIR / a).mkdir(parents=True, exist_ok=True)
+    out = srv.dispatch_tool("house notice", target="all", ring="knock")
+    rung = sorted(r["to"] for r in out["rings"])
+    assert "gamma" not in rung and set(rung) >= {"alpha", "beta", "epsilon"}
+
+
+def test_ring_again_about_existing_mail_only_yours_only_unread(tmp_path, monkeypatch):
+    srv = _load(tmp_path, monkeypatch)
+    sent = srv.dispatch_tool("please look", target="epsilon")
+    out = srv.ring_tool(sent["id"], "wake")
+    assert out["rings"][0]["to"] == "epsilon" and out["rings"][0]["priority"] == "wake"
+    assert _rings(tmp_path, "epsilon")[0]["ref"] == sent["id"]
     with pytest.raises(ValueError):
-        srv.ring_tool("all", "x")
+        srv.ring_tool("msg-does-not-exist")
     with pytest.raises(ValueError):
-        srv.ring_tool("gamma", "x")
+        srv.dispatch_tool("x", target="beta", ring="alarm")
+    # mail somebody else sent is not yours to ring about
+    (srv.DISPATCH_DIR / "gamma").mkdir(parents=True, exist_ok=True)
+    (srv.DISPATCH_DIR / "gamma" / "1-beta.json").write_text(json.dumps(
+        {"id": "msg-from-beta", "from": "beta", "to": "gamma", "content": "hi", "timestamp": "2026-09-19T00:00:00Z", "state": "pending"}))
     with pytest.raises(ValueError):
-        srv.ring_tool("beta", "x", "whisper")
-    assert not (tmp_path / "ear" / "rings").exists() or not list((tmp_path / "ear" / "rings").iterdir())
+        srv.ring_tool("msg-from-beta")
+
+
+def test_alarm_is_its_own_channel_with_its_own_message(tmp_path, monkeypatch):
+    srv = _load(tmp_path, monkeypatch)
+    out = srv.alarm_tool("Cell is down; need you to relaunch Garden.", ref="msg-1")
+    assert out["alarmed"] and out["to"] == "eschaton"
+    files = list((tmp_path / "escalation").glob("*.json"))
+    assert len(files) == 1
+    rec = json.loads(files[0].read_text())
+    assert rec["kind"] == "alarm" and rec["body"].startswith("Cell is down") and rec["ref"] == "msg-1"
+    ear = srv._ear_module()
+    assert ear.verify({k: v for k, v in rec.items() if k != "kind"})
+    assert _rings(tmp_path, "eschaton") == [], "an alarm is not a ring"

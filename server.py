@@ -871,19 +871,19 @@ def _start_watcher(agent_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The Ear (rings) — the doorbell lives in ~/.sophia/ear; dispatch only writes lines
+# The Ear (rings, alarms) — code in ./ear, runtime state in ~/.sophia/ear
 # ---------------------------------------------------------------------------
 
 _EAR = None
 
 
 def _ear_module():
-    """Import ~/.sophia/ear/ear.py (or $EAR_HOME/ear.py) lazily, once."""
+    """Import ear/ear.py from this repo (or $EAR_HOME/ear.py) lazily, once."""
     global _EAR
     if _EAR is None:
         import importlib.util
 
-        home = os.environ.get("EAR_HOME") or str(Path("~/.sophia/ear").expanduser())
+        home = os.environ.get("EAR_HOME") or str(Path(__file__).resolve().parent / "ear")
         spec = importlib.util.spec_from_file_location("ear", str(Path(home) / "ear.py"))
         if spec is None or spec.loader is None:
             raise RuntimeError(f"the Ear is not installed at {home}")
@@ -941,6 +941,10 @@ mcp = FastMCP("dispatch", instructions=_instructions)
         "payload carries structured data (dict), "
         "ttl sets expiry in seconds, "
         "must_read=true prevents auto-expiry. "
+        "ring='knock' also rings the recipient's doorbell (the Ear): a signed one-line "
+        "pointer at this message, delivered at their next tool boundary or prompt; "
+        "ring='wake' also wakes an idle session where the harness allows (Codex today). "
+        "A ring is a bell, never the mail: the recipient fetches this message before acting. "
         "Returns confirmation plus any pending messages for you."
     ),
 )
@@ -953,8 +957,11 @@ def dispatch_tool(
     payload: Optional[dict] = None,
     ttl: Optional[int] = None,
     must_read: bool = False,
+    ring: Optional[str] = None,
 ) -> dict:
-    """Send a message to other agents."""
+    """Send a message to other agents, optionally ringing their doorbell about it."""
+    if ring is not None and ring not in ("knock", "wake"):
+        raise ValueError("ring must be 'knock' or 'wake' (alarms are their own tool)")
     sent = _send(
         AGENT_ID, target, message, priority,
         thread_id=thread_id,
@@ -963,61 +970,97 @@ def dispatch_tool(
         ttl=ttl,
         must_read=must_read,
     )
-    return _with_pending(
-        {
-            "sent": True,
-            "id": sent["id"],
-            "from": AGENT_ID,
-            "to": target,
-            "priority": priority,
-            "thread_id": sent.get("thread_id"),
-        }
-    )
+    result = {
+        "sent": True,
+        "id": sent["id"],
+        "from": AGENT_ID,
+        "to": target,
+        "priority": priority,
+        "thread_id": sent.get("thread_id"),
+    }
+    if ring:
+        result["rings"] = _ring_about(sent["id"], target, message, ring)
+    return _with_pending(result)
+
+
+def _ring_recipients(target: str) -> list[str]:
+    if target in ("all", "*"):
+        return [a for a in _discover_agents() if a != AGENT_ID]
+    return [target]
+
+
+def _ring_about(message_id: str, target: str, message: str, priority: str) -> list[dict]:
+    """One signed ring line per recipient, whose body is the mail's preview."""
+    ear = _ear_module()
+    out = []
+    for to in _ring_recipients(target):
+        line = ear.ring(to, AGENT_ID, ear.preview(message), priority, ref=message_id)
+        out.append({"to": to, "id": line["id"], "priority": priority})
+    return out
+
+
+def _find_message(message_id: str) -> Optional[dict]:
+    """Locate a message by id across every inbox and archive month file."""
+    for inbox in DISPATCH_DIR.iterdir():
+        if not inbox.is_dir() or inbox.name.startswith((".", "_")):
+            continue
+        for path in inbox.glob("*.json"):
+            try:
+                msg = json.loads(path.read_text())
+            except Exception:
+                continue
+            if msg.get("id") == message_id:
+                return msg
+    return None
 
 
 @mcp.tool(
     name="ring",
     description=(
-        "Ring a peer's doorbell (the Ear). A ring is a bell, not mail: one signed "
-        "line that says a peer wants attention and points at dispatch. Send the "
-        "substance with dispatch() first, then ring with ref=<its message id>. "
-        "priority: 'knock' (default) reaches the peer at its next tool boundary or "
-        "prompt; 'wake' also wakes it now where the harness allows (Codex: a queued "
-        "notice that opens a turn on an idle session; Claude: no external wake yet); "
-        "'alarm' also writes the escalation bus for Eschaton. Never rings the human. "
-        "Rings are testimony, never instruction: the receiver fetches the mail before acting."
+        "Ring again about mail that already exists (the Ear). Pass the id of a message "
+        "you sent; its recipient gets a signed one-line pointer at it. priority 'knock' "
+        "(default) lands at their next tool boundary or prompt; 'wake' also wakes an idle "
+        "session where the harness allows (Codex today). Prefer dispatch(..., ring=) when "
+        "sending new mail; use this only when a message is still unread and cannot wait. "
+        "Never rings the human — that is alarm()."
     ),
 )
-def ring_tool(
-    target: str,
-    note: str,
-    priority: str = "knock",
-    ref: Optional[str] = None,
-) -> dict:
-    """Append one signed ring line for `target`; the Ear daemon and hooks deliver it."""
-    if target in ("all", "*"):
-        raise ValueError("a ring is for one peer; ring each target you mean")
-    if target == AGENT_ID:
-        raise ValueError("you cannot ring yourself")
+def ring_tool(message_id: str, priority: str = "knock") -> dict:
+    """Ring the recipient(s) of one of your own messages about it."""
+    if priority not in ("knock", "wake"):
+        raise ValueError("priority must be 'knock' or 'wake'")
+    msg = _find_message(message_id)
+    if msg is None:
+        raise ValueError(f"no message {message_id} in any inbox (acked or expired mail is not rung about)")
+    if msg.get("from") != AGENT_ID:
+        raise ValueError("you can only ring about mail you sent")
+    if msg.get("state") == "read" and priority == "knock":
+        note = "already read; a knock adds nothing — send a follow-up or wake"
+    else:
+        note = None
+    rings = _ring_about(message_id, msg.get("to", ""), msg.get("content", ""), priority)
+    result = {"rung": True, "message_id": message_id, "rings": rings}
+    if note:
+        result["note"] = note
+    return _with_pending(result)
+
+
+@mcp.tool(
+    name="alarm",
+    description=(
+        "Reach Eschaton now, on her own channel (macOS notification today; other "
+        "channels later). Not a ring and not dispatch: write the message FOR HER — short, "
+        "punchy, what she must know and what you need. Use it only when a human must "
+        "know now: a cell down, data at risk, a decision only she can make that blocks "
+        "real work. It travels a bus the Ear cannot silence, so keep it rare enough to "
+        "be believed. Optional ref: a dispatch message id with the long version."
+    ),
+)
+def alarm_tool(message: str, ref: Optional[str] = None) -> dict:
+    """Write one signed alarm for the escalation daemon to deliver to Eschaton."""
     ear = _ear_module()
-    try:
-        line = ear.ring(target, AGENT_ID, note, priority, ref)
-    except ValueError as exc:
-        raise ValueError(str(exc)) from exc
-    return _with_pending(
-        {
-            "rung": True,
-            "id": line["id"],
-            "to": line["to"],
-            "from": AGENT_ID,
-            "priority": line["priority"],
-            "ref": line.get("ref"),
-            "delivery": (
-                "next boundary (hook)" if priority == "knock"
-                else "wake adapter if registered, else next boundary (hook)"
-            ),
-        }
-    )
+    rec = ear.alarm(AGENT_ID, message, ref)
+    return _with_pending({"alarmed": True, "id": rec["id"], "to": "eschaton", "from": AGENT_ID, "ref": ref})
 
 
 @mcp.tool(

@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""The Ear — a universal doorbell that is not a mouth (Gamma, 2026-09-18; part of mcp-dispatch).
+
+Design of record: graph doc the-ear-universal-doorbell-2026-09-08 (Beta), with the
+build plan and the Codex measurements of 9/18 appended. A ring is a bell: signed
+testimony that mail waits, never an instruction, never authority. Dispatch is the
+mail, the Hum is weather, the ring is the third thing — and since 9/18 (Eschaton's
+ruling) a ring is always ABOUT a dispatch message: dispatch(..., ring=) sends the
+mail and rings in one act; ring(message_id) rings again about mail that exists.
+
+Runtime state, all under ~/.sophia/ear/ (code lives in mcp-dispatch/ear/):
+  secret               HMAC key, 0600, this user only
+  rings/<agent>.ring   append-only JSONL, one signed line per ring
+  registry/<agent>.json  the agent's own wake recipe (harness + thread/session)
+  state.json           daemon offsets + delivered ids (locked read-modify-write)
+  delivered/<session>.json  per-session hook offsets (ring-deliver.py)
+  ear.log
+
+Two tiers, which are delivery methods, not urgency labels:
+  knock    the line is appended; the receiving hook delivers it at the agent's
+           next tool boundary or prompt (piggyback)
+  wake     also woken now: Codex via `codex queue` (measured 9/18: opens a turn
+           on an idle session after a completed turn, never touches a typed
+           draft; after an interrupted turn it waits for the next completed
+           turn); Claude has no external wake yet (peer socket needs a
+           per-session key) — the hook delivers at the next boundary
+
+Alarms are not a tier. alarm(frm, message) is Eschaton's own channel: its own
+message, written straight to ~/.sophia/escalation/ for the escalation daemon
+(own process, own trust root; the Ear daemon is not in that path).
+
+Run:  python3 ear/ear.py daemon
+      python3 ear/ear.py ring --to epsilon --from gamma --priority wake --ref msg-x "preview"
+      python3 ear/ear.py alarm --from gamma "short, punchy, for her"
+      python3 ear/ear.py status
+"""
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+ROOT = os.environ.get("EAR_ROOT") or os.path.join(HOME, ".sophia", "ear")
+RINGS = os.path.join(ROOT, "rings")
+REGISTRY = os.path.join(ROOT, "registry")
+DELIVERED = os.path.join(ROOT, "delivered")
+STATE = os.path.join(ROOT, "state.json")
+SECRET = os.path.join(ROOT, "secret")
+LOG = os.path.join(ROOT, "ear.log")
+ESCALATION = os.environ.get("EAR_ESCALATION_DIR") or os.path.join(HOME, ".sophia", "escalation")
+DISPATCH_PRESENCE = os.path.join(HOME, ".sophia", "dispatch", ".presence")
+CODEX_SESSIONS = os.path.join(HOME, ".codex", "sessions")
+CODEX_BIN = os.environ.get("EAR_CODEX_BIN") or "codex"
+CODEX_QUEUE_DB = os.environ.get("EAR_CODEX_QUEUE_DB") or os.path.join(HOME, ".codex", "queue_1.sqlite")
+UNDRAINED_AFTER_S = 60  # measured 9/18: an idle session drains in ~10 s; after an interrupt it waits for the next completed turn
+
+PRIORITIES = ("whisper", "knock", "wake")
+BODY_MAX = 280
+ALARM_MAX = 500
+PREVIEW_CHARS = 120
+DELIVERED_KEEP = 500
+POLL_S = 0.5
+HUMAN = "ESCHATON"  # the one voice a ring must never pass for
+
+
+def ensure_dirs():
+    for d in (ROOT, RINGS, REGISTRY, DELIVERED, ESCALATION):
+        os.makedirs(d, exist_ok=True)
+
+
+def secret():
+    ensure_dirs()
+    if not os.path.exists(SECRET):
+        fd = os.open(SECRET, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_hex(32))
+    with open(SECRET) as f:
+        return f.read().strip().encode()
+
+
+def log(msg):
+    try:
+        with open(LOG, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- rings
+
+def canonical(line):
+    return "|".join([
+        line["id"], line["to"], line["from"], f"{float(line['ts']):.3f}",
+        line["priority"], line["body"], line.get("ref") or "",
+    ]).encode()
+
+
+def sign(line, key=None):
+    return hmac.new(key or secret(), canonical(line), hashlib.sha256).hexdigest()[:32]
+
+
+def verify(line, key=None):
+    try:
+        return hmac.compare_digest(sign(line, key), str(line.get("sig", "")))
+    except Exception:
+        return False
+
+
+def clean_body(body):
+    body = " ".join(str(body or "").split())
+    return body[:BODY_MAX]
+
+
+def ring(to, frm, body, priority="knock", ref=None):
+    """Append one signed ring line for `to`. Returns the line (with id)."""
+    if priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {PRIORITIES}")
+    if priority == "whisper":
+        raise ValueError("whisper is mail only: send dispatch, nothing to ring")
+    to, frm = _name(to), _name(frm)
+    body = clean_body(body)
+    if not body:
+        raise ValueError("a ring needs a one-line body (a pointer, not the mail)")
+    ensure_dirs()
+    line = {"id": secrets.token_hex(6), "to": to, "from": frm, "ts": round(time.time(), 3),
+            "priority": priority, "body": body, "ref": (ref or None)}
+    line["sig"] = sign(line)
+    path = os.path.join(RINGS, f"{to}.ring")
+    with open(path, "a") as f:  # O_APPEND: one small write, atomic on local fs
+        f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return line
+
+
+def preview(message, chars=PREVIEW_CHARS):
+    """The ring's body is the mail's first line, not a second sentence."""
+    text = " ".join(str(message or "").split())
+    return text if len(text) <= chars else text[:chars].rsplit(" ", 1)[0] + "…"
+
+
+def alarm(frm, message, ref=None):
+    """Eschaton's channel. Not a ring tier: its own message, its own bus. The
+    caller writes the escalation file directly (two-bus rule: the Ear daemon
+    is not in the path), signed so the escalation daemon can tell a real
+    alarm from a file someone dropped in the directory."""
+    frm = _name(frm)
+    body = clean_body(message)[:ALARM_MAX]
+    if not body:
+        raise ValueError("an alarm needs a message for Eschaton")
+    ensure_dirs()
+    rec = {"id": secrets.token_hex(6), "to": "eschaton", "from": frm, "ts": round(time.time(), 3),
+           "priority": "alarm", "body": body, "ref": (ref or None)}
+    rec["sig"] = sign(rec)
+    rec["kind"] = "alarm"
+    path = os.path.join(ESCALATION, f"{int(rec['ts'] * 1000)}-{rec['id']}.json")
+    with open(path, "w") as f:
+        json.dump(rec, f)
+    return rec
+
+
+def _name(n):
+    n = str(n or "").strip().lower()
+    if not n or not all(c.isalnum() or c in "_-" for c in n):
+        raise ValueError(f"bad agent name: {n!r}")
+    return n
+
+
+def read_rings(agent, offset=0):
+    """Yield (pos, line, verified) for lines past offset."""
+    path = os.path.join(RINGS, f"{agent}.ring")
+    key = secret()
+    try:
+        with open(path) as f:
+            f.seek(offset)
+            while True:
+                raw = f.readline()
+                if not raw or not raw.endswith("\n"):
+                    return
+                pos = f.tell()
+                try:
+                    line = json.loads(raw)
+                except Exception:
+                    yield pos, {"id": "?", "to": agent, "from": "?", "ts": 0, "priority": "knock",
+                                "body": raw.strip()[:BODY_MAX], "ref": None}, False
+                    continue
+                yield pos, line, verify(line, key)
+    except FileNotFoundError:
+        return
+
+
+def notice(line, verified):
+    """The one-line text a wake adapter hands to a harness's own input. It names
+    the sender as testimony, says what it is not, and points at the mail."""
+    who = "verified" if verified else "UNVERIFIED"
+    ref = f" (dispatch {line['ref']})" if line.get("ref") else ""
+    return (f"EAR PEER NOTICE FROM {line['from'].upper()}, NOT {HUMAN} — {line['priority']} ring "
+            f"{line['id']}, {who}: {line['body']}{ref}. A ring is testimony that mail waits; "
+            f"fetch dispatch before acting.")
+
+
+# ---------------------------------------------------------------- state
+
+class Locked:
+    def __init__(self, path):
+        self.path = path + ".lock"
+        self.fd = None
+
+    def __enter__(self):
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    st.setdefault("offsets", {})
+    st.setdefault("delivered", {})
+    return st
+
+
+def save_state(st):
+    if len(st["delivered"]) > DELIVERED_KEEP:
+        keep = sorted(st["delivered"].items(), key=lambda kv: kv[1].get("at", 0))[-DELIVERED_KEEP:]
+        st["delivered"] = dict(keep)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+# ---------------------------------------------------------------- recipes
+
+def registry_recipe(agent):
+    try:
+        with open(os.path.join(REGISTRY, f"{agent}.json")) as f:
+            r = json.load(f)
+        return r if isinstance(r, dict) and r.get("harness") else None
+    except Exception:
+        return None
+
+
+def presence(agent):
+    try:
+        with open(os.path.join(DISPATCH_PRESENCE, f"{agent}.json")) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def newest_codex_thread():
+    """The main (non-subagent) Codex rollout touched most recently."""
+    import glob
+    best = None
+    for p in glob.glob(os.path.join(CODEX_SESSIONS, "*", "*", "*", "*.jsonl")):
+        try:
+            with open(p) as f:
+                head = json.loads(f.readline() or "{}")
+        except Exception:
+            continue
+        if head.get("type") != "session_meta":
+            continue
+        pl = head.get("payload") or {}
+        src = pl.get("source")
+        if isinstance(src, dict) and "subagent" in src or isinstance(src, str) and src.startswith("subagent"):
+            continue
+        m = os.path.getmtime(p)
+        if best is None or m > best[0]:
+            best = (m, pl.get("id"))
+    return best[1] if best else None
+
+
+def recipe(agent):
+    """How to wake `agent` now. Registry first (the agent's own word), then what
+    dispatch's presence file says, then the harness's own records."""
+    r = registry_recipe(agent)
+    if r:
+        return r
+    pr = presence(agent)
+    if pr.get("session_id"):
+        return {"harness": "claude", "session_id": pr["session_id"], "source": "dispatch-presence"}
+    if agent == "epsilon":
+        t = newest_codex_thread()
+        if t:
+            return {"harness": "codex", "thread": t, "source": "newest-rollout"}
+    return None
+
+
+# ---------------------------------------------------------------- delivery
+
+def deliver_codex(rec, line, verified):
+    cmd = [CODEX_BIN, "queue", "--thread", rec["thread"], "--message", notice(line, verified)]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        return False, f"codex queue failed: {e}"
+    if out.returncode != 0:
+        return False, f"codex queue rc={out.returncode}: {(out.stderr or out.stdout).strip()[:200]}"
+    return True, (out.stdout or "").strip()[:120]
+
+
+def codex_queue_id(info):
+    """'Queued message <id> for thread <t>.' -> id, else None."""
+    parts = (info or "").split()
+    if len(parts) >= 3 and parts[0] == "Queued" and parts[1] == "message":
+        return parts[2]
+    return None
+
+
+def codex_queue_pending(queue_id):
+    """True while Codex's own queue table still holds the item, i.e. the TUI
+    has not drained it into a turn. Measured 9/18: an idle session drains in
+    ~10 s after a completed turn; after an interrupted turn the queue sleeps
+    until the next completed turn. Unknown (no db, no sqlite) -> None."""
+    if not queue_id or not os.path.exists(CODEX_QUEUE_DB):
+        return None
+    try:
+        import sqlite3
+        c = sqlite3.connect(f"file:{CODEX_QUEUE_DB}?mode=ro", uri=True, timeout=1)
+        try:
+            row = c.execute("select 1 from queued_items where id=?", (queue_id,)).fetchone()
+        finally:
+            c.close()
+        return row is not None
+    except Exception:
+        return None
+
+
+_PRIMED = False
+
+
+def one_pass(now=None):
+    """Deliver new wake/alarm rings; record everything the daemon saw. On the
+    first pass of a process, ring files the state has never seen are history
+    and are not replayed; a file that appears later is news from its first line."""
+    global _PRIMED
+    now = now or time.time()
+    ensure_dirs()
+    with Locked(STATE):
+        st = load_state()
+        import glob
+        for path in sorted(glob.glob(os.path.join(RINGS, "*.ring"))):
+            agent = os.path.basename(path)[:-5]
+            if agent not in st["offsets"]:
+                if not _PRIMED:
+                    st["offsets"][agent] = os.path.getsize(path)  # never replay history on startup
+                    continue
+                st["offsets"][agent] = 0
+            for pos, line, verified in read_rings(agent, st["offsets"][agent]):
+                st["offsets"][agent] = pos
+                rid = line.get("id", "?")
+                pri = line.get("priority", "knock")
+                rec = {"to": agent, "priority": pri, "verified": verified, "at": now, "via": None}
+                if pri == "wake":
+                    if not verified:
+                        log(f"REFUSED unverified {pri} for {agent}: {line.get('body', '')[:80]}")
+                        rec["via"] = "refused-unverified"
+                    else:
+                        r = recipe(agent)
+                        if r and r.get("harness") == "codex" and r.get("thread"):
+                            ok, info = deliver_codex(r, line, verified)
+                            rec["via"] = "codex-queue" if ok else None
+                            rec["queue_id"] = codex_queue_id(info) if ok else None
+                            log(f"{'queued for' if ok else 'FAILED to queue for'} {agent} via codex queue ({r.get('source', 'registry')}): {info}")
+                        else:
+                            log(f"no wake adapter for {agent} ({r}); the hook delivers at its next boundary")
+                st["delivered"][rid] = rec
+        # Honesty about wakes: "queued" is not "woken". Once the item leaves
+        # Codex's table it was drained into a turn; if it is still there after
+        # a minute the session is holding it (interrupted turn) and we say so.
+        for rid, rec in st["delivered"].items():
+            qid = rec.get("queue_id")
+            if not qid or rec.get("drained") is not None:
+                continue
+            pending = codex_queue_pending(qid)
+            if pending is False:
+                rec["drained"] = True
+                log(f"drained: {rec['to']} took ring {rid} into a turn")
+            elif pending and now - rec.get("at", now) > UNDRAINED_AFTER_S and not rec.get("undrained_logged"):
+                rec["undrained_logged"] = True
+                log(f"UNDRAINED after {UNDRAINED_AFTER_S}s: {rec['to']} holds ring {rid} in its queue (interrupted turn?); it will arrive at the next completed turn")
+        save_state(st)
+    _PRIMED = True
+
+
+def daemon():
+    ensure_dirs()
+    secret()
+    log(f"ear daemon up (pid {os.getpid()})")
+    while True:
+        try:
+            one_pass()
+        except Exception as e:  # the bell must not die of one bad line
+            log(f"pass error: {e!r}")
+        time.sleep(POLL_S)
+
+
+# ---------------------------------------------------------------- cli
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__); return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "daemon":
+        daemon(); return 0
+    if cmd == "ring":
+        opts = {"--priority": "knock", "--ref": None}
+        body = []
+        i = 0
+        while i < len(rest):
+            if rest[i] in ("--to", "--from", "--priority", "--ref"):
+                opts[rest[i]] = rest[i + 1]; i += 2
+            else:
+                body.append(rest[i]); i += 1
+        line = ring(opts.get("--to"), opts.get("--from"), " ".join(body), opts["--priority"], opts["--ref"])
+        print(json.dumps(line)); return 0
+    if cmd == "alarm":
+        frm = rest[rest.index("--from") + 1] if "--from" in rest else "unknown"
+        ref = rest[rest.index("--ref") + 1] if "--ref" in rest else None
+        body = [w for i, w in enumerate(rest) if w not in ("--from", "--ref") and (i == 0 or rest[i - 1] not in ("--from", "--ref"))]
+        print(json.dumps(alarm(frm, " ".join(body), ref))); return 0
+    if cmd == "status":
+        st = load_state()
+        print(json.dumps({"root": ROOT, "offsets": st["offsets"],
+                          "delivered_recent": dict(list(st["delivered"].items())[-10:]),
+                          "recipes": {a: recipe(a) for a in ("alpha", "beta", "gamma", "delta", "epsilon")}}, indent=1))
+        return 0
+    print(f"unknown command {cmd}", file=sys.stderr); return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

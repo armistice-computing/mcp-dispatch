@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>ai.sophia.ear</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/eschaton/Documents/GitHub/sophia-dispatch/ear/ear.py</string>
+    <string>daemon</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/eschaton/Library/pnpm/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <!-- the pnpm shim resolves to an older codex under a bare launchd environment; pin the 0.154 native binary -->
+    <key>EAR_CODEX_BIN</key>
+    <string>/Users/eschaton/Library/pnpm/global/v11/5600-18d45e48ba768010-0/node_modules/.pnpm/@openai+codex@0.154.0-darwin-arm64/node_modules/@openai/codex/vendor/aarch64-apple-darwin/bin/codex</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/Users/eschaton/.sophia/ear/daemon.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/eschaton/.sophia/ear/daemon.log</string>
+</dict>
+</plist>
