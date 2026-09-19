@@ -127,9 +127,10 @@ class DoorTests(unittest.TestCase):
 
     # ---- the tee ---------------------------------------------------------
     def test_alarms_and_asks_are_teed_once_from_pending_or_delivered(self):
+        door = self.door()
+        self.go(door.one_pass())  # a new door primes on an empty bus
         alarm = self.ear.alarm("gamma", "cell down")
         ask = self.ear.ask("beta", "push the tour to 3?", "no", 10)
-        door = self.door()
         self.go(door.one_pass())
         self.assertEqual(len(self.sent), 2)
         self.assertIn("🔔 **alarm from gamma**\ncell down", self.sent)
@@ -148,7 +149,25 @@ class DoorTests(unittest.TestCase):
         self.assertIn(ask["id"], self.door_mod.load_state()["asks"])
         self.assertIn(alarm["id"], self.door_mod.load_state()["seen"])
 
+    def test_a_new_door_treats_the_existing_bus_as_history(self):
+        old_alarm = self.ear.alarm("gamma", "yesterday's cell down")
+        old_ask = self.ear.ask("beta", "yesterday's question?", "no", 10)
+        door = self.door()  # no state file yet: new
+        self.go(door.one_pass())
+        self.assertEqual(self.sent, [], "history is never replayed to her phone")
+        state = self.door_mod.load_state()
+        self.assertTrue(state["primed"])
+        self.assertIn(old_alarm["id"], state["seen"])
+        self.assertIn(old_ask["id"], state["seen"])
+        self.assertNotIn(old_ask["id"], state["asks"], "a historical ask is not open")
+        fresh = self.ear.alarm("gamma", "today's cell down")
+        self.go(door.one_pass())
+        self.assertEqual(self.sent, ["🔔 **alarm from gamma**\ntoday's cell down"])
+        self.assertIn(fresh["id"], self.door_mod.load_state()["seen"])
+
     def test_expired_and_unverified_bus_files_are_never_sent(self):
+        door = self.door()
+        self.go(door.one_pass())  # primed on an empty bus, so what follows is news
         rec = self.ear.ask("beta", "stale?", "yes", 1)
         path = os.path.join(self.ear.ESCALATION, [n for n in os.listdir(self.ear.ESCALATION) if n.endswith(".json")][0])
         rec["deadline"] = time.time() - 1
@@ -159,13 +178,14 @@ class DoorTests(unittest.TestCase):
         forged["body"] = "forged"
         with open(fpath, "w") as f:
             json.dump(forged, f)
-        self.go(self.door().one_pass())
+        self.go(door.one_pass())
         self.assertEqual(self.sent, [])
 
     # ---- inbound ---------------------------------------------------------
     def test_her_reply_answers_the_open_ask_and_wakes_the_named_agents(self):
-        ask = self.ear.ask("beta", "tour at 3?", "no", 10)
         door = self.door()
+        self.go(door.one_pass())
+        ask = self.ear.ask("beta", "tour at 3?", "no", 10)
         self.go(door.one_pass())
         self.sent.clear()
         out = self.go(door.inbound("881729836371046492", "yes, 3 works", message_id=777))
@@ -204,8 +224,9 @@ class DoorTests(unittest.TestCase):
         self.assertFalse(out["accepted"])
 
     def test_answered_ask_is_not_answered_again_by_the_next_reply(self):
-        ask = self.ear.ask("beta", "q?", "no", 10)
         door = self.door()
+        self.go(door.one_pass())
+        ask = self.ear.ask("beta", "q?", "no", 10)
         self.go(door.one_pass())
         self.ear.write_answer(ask["id"], "typed in the terminal", "terminal")
         out = self.go(door.inbound("881729836371046492", "late reply", message_id=9))

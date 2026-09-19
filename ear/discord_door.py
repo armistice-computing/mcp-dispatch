@@ -83,15 +83,20 @@ def token():
 
 
 def load_state():
+    """The door's memory of what it carried. A door with NO state file is new:
+    it must not replay every alarm and ask already sitting in the escalation
+    daemon's delivered/ (measured 2026-09-19: a fresh door re-sent a morning
+    alarm to her phone). `primed` says the first pass has marked history."""
     try:
         with open(STATE) as f:
             st = json.load(f)
         if not isinstance(st, dict):
             raise ValueError
     except Exception:
-        st = {}
+        st = {"primed": False}
     st.setdefault("seen", [])
     st.setdefault("asks", {})
+    st.setdefault("primed", True)
     return st
 
 
@@ -187,14 +192,37 @@ class Door:
             carried += 1
         return carried
 
+    def _bus_paths(self):
+        return sorted(glob.glob(os.path.join(ESCALATION, "*.json")) + glob.glob(os.path.join(ESC_DELIVERED, "*.json")))
+
+    def prime(self):
+        """First pass of a new door: everything already on the bus is history,
+        not news. Marked seen, never sent. Same rule as the Ear daemon."""
+        if self.state.get("primed"):
+            return 0
+        seen = set(self.state["seen"])
+        for path in self._bus_paths():
+            try:
+                with open(path) as f:
+                    rid = json.load(f).get("id")
+            except Exception:
+                continue
+            if rid:
+                seen.add(rid)
+        self.state["seen"] = sorted(seen)
+        self.state["primed"] = True
+        log(f"primed: {len(seen)} bus records treated as history")
+        return len(seen)
+
     async def tee_escalation(self):
         """Alarms and asks reach Discord too. Read both the pending directory
         and the escalation daemon's delivered/ so a file that daemon moved
         before we saw it is still carried once (ids dedupe). The notification
         path is untouched: this is a tee, not a replacement."""
+        self.prime()
         carried = 0
         seen = set(self.state["seen"])
-        paths = sorted(glob.glob(os.path.join(ESCALATION, "*.json")) + glob.glob(os.path.join(ESC_DELIVERED, "*.json")))
+        paths = self._bus_paths()
         for path in paths:
             try:
                 with open(path) as f:
@@ -357,6 +385,8 @@ def run_send_once(text):
         return 2
     discord, client = _client(cfg)
 
+    outcome = {"rc": 1}
+
     @client.event
     async def on_ready():
         try:
@@ -364,11 +394,14 @@ def run_send_once(text):
             for part in chunks(text):
                 await user.send(part)
             print(f"sent to {user} as {client.user}")
+            outcome["rc"] = 0
+        except Exception as e:  # discord.py would swallow this silently
+            print(f"send failed: {e!r}", file=sys.stderr)
         finally:
             await client.close()
 
     client.run(tok, log_handler=None)
-    return 0
+    return outcome["rc"]
 
 
 def main(argv):
