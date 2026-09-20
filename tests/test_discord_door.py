@@ -210,6 +210,18 @@ class DoorTests(unittest.TestCase):
         self.assertIsNone(out2["answered"])
         self.assertEqual(len(list(self.ear.read_rings("beta"))), 2)
 
+    def test_last_inbox_message_id_is_the_newest_snowflake(self):
+        door = self.door()
+        self.assertEqual(door.last_inbox_message_id(), 0)
+        self.go(door.inbound("881729836371046492", "one", message_id=1550000000000000001))
+        self.go(door.inbound("881729836371046492", "two", message_id=1550000000000000009))
+        self.go(door.inbound("881729836371046492", "three", message_id=1550000000000000005))
+        self.assertEqual(door.last_inbox_message_id(), 1550000000000000009)
+        # a REST-backfilled line without a numeric id does not confuse it
+        with open(self.door_mod.INBOX, "a") as f:
+            f.write(json.dumps({"id": "discord:rest-backfill-x", "ts": 1.0, "from": "eschaton", "text": "x"}) + "\n")
+        self.assertEqual(door.last_inbox_message_id(), 1550000000000000009)
+
     def test_strangers_and_empty_messages_are_dropped(self):
         door = self.door()
         out = self.go(door.inbound("123", "hi", message_id=1))
@@ -258,7 +270,9 @@ class DoorTests(unittest.TestCase):
         self.assertEqual(posted, [both["id"]])
 
     def test_inbox_reads_newest_last_with_since_and_limit(self):
-        door = self.door()
+        import itertools
+        ticks = itertools.count(1_789_000_000.0, 1.0)  # three inbound lines in one real ms share a ts
+        door = self.door_mod.Door(self.fake_send, cfg=self.cfg, now=lambda: next(ticks))
         self.go(door.one_pass())
         for i, text in enumerate(["first", "second", "third"]):
             self.go(door.inbound("881729836371046492", text, message_id=100 + i))

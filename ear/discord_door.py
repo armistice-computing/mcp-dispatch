@@ -52,6 +52,14 @@ LOG = os.path.join(DISCORD, "door.log")
 ESCALATION = ear.ESCALATION
 ESC_DELIVERED = os.path.join(ESCALATION, "delivered")
 POLL_S = 1.0
+# The gateway can die while the process lives (measured 2026-09-20: the Mac
+# slept, discord.py never re-established the websocket, and a morning DM was
+# missed for two hours). The loop watches the client's own closed/latency state
+# and exits the process when the gateway has been gone this long, so launchd
+# restarts a fresh one; on every (re)connect the door backfills DMs newer than
+# the last inbox line by REST, so nothing sent while it was deaf is lost.
+GATEWAY_DEAD_S = 120.0
+BACKFILL_LIMIT = 50
 CHUNK = 2000  # Discord's hard limit per message
 SEEN_KEEP = 2000
 TOKEN_ACCOUNT, TOKEN_SERVICE = "sophia", "sophia-discord-bot"
@@ -261,6 +269,22 @@ class Door:
         self.state["seen"] = [i for i in self.state["seen"] if i in seen] + [i for i in seen if i not in self.state["seen"]]
         return carried
 
+    def last_inbox_message_id(self):
+        """The newest Discord message id the inbox holds (snowflakes sort by time)."""
+        newest = 0
+        try:
+            with open(INBOX) as f:
+                for line in f:
+                    try:
+                        rid = str(json.loads(line).get("id", ""))
+                    except Exception:
+                        continue
+                    if rid.startswith("discord:") and rid[8:].isdigit():
+                        newest = max(newest, int(rid[8:]))
+        except FileNotFoundError:
+            pass
+        return newest
+
     def open_ask(self):
         """The newest ask whose deadline is ahead and which nobody answered yet."""
         now = self.now()
@@ -344,26 +368,62 @@ def run_daemon():
     discord, client = _client(cfg)
     door = {"d": None}
 
+    async def backfill(user):
+        """DMs she sent while the door was deaf: everything newer than the last
+        inbox line, oldest first, through the same inbound path."""
+        try:
+            after = door["d"].last_inbox_message_id()
+            channel = user.dm_channel or await user.create_dm()
+            kwargs = {"limit": BACKFILL_LIMIT, "oldest_first": True}
+            if after:
+                kwargs["after"] = discord.Object(id=after)
+            count = 0
+            async for message in channel.history(**kwargs):
+                if message.author.id == user.id and (not after or message.id > after):
+                    await door["d"].inbound(message.author.id, message.content, message.id)
+                    count += 1
+            if count:
+                log(f"backfilled {count} message(s) missed while the gateway was down")
+        except Exception as e:
+            log(f"backfill failed: {e!r}")
+
     @client.event
     async def on_ready():
-        if door["d"] is not None:
-            return  # reconnect, not a fresh start
         user = await client.fetch_user(int(cfg["user_id"]))
+        if door["d"] is not None:
+            log("gateway reconnected")
+            await backfill(user)
+            return
 
         async def send(text):
             await user.send(text)
 
         door["d"] = Door(send, cfg)
         log(f"door open as {client.user} for user {user.id}")
+        await backfill(user)
 
         async def loop():
+            dead_since = None
             while True:
                 try:
                     await door["d"].one_pass()
                 except Exception as e:
                     log(f"pass failed: {e!r}")
+                # discord.py reports an unhealthy socket as closed or as infinite latency
+                gone = client.is_closed() or client.latency != client.latency or client.latency == float("inf")
+                if gone:
+                    dead_since = dead_since or time.time()
+                    if time.time() - dead_since > GATEWAY_DEAD_S:
+                        log(f"gateway gone for {int(time.time() - dead_since)}s; exiting so launchd restarts the door")
+                        os._exit(3)
+                else:
+                    dead_since = None
                 await asyncio.sleep(POLL_S)
         client.loop.create_task(loop())
+
+    @client.event
+    async def on_resumed():
+        log("gateway session resumed")
 
     @client.event
     async def on_message(message):
