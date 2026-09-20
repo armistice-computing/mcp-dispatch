@@ -309,7 +309,7 @@ class Door:
         return rid, a
 
     # ---- inbound -------------------------------------------------------
-    async def inbound(self, author_id, text, message_id=None):
+    async def inbound(self, author_id, text, message_id=None, sent_at=None):
         """One message from Discord. Only hers counts; it is recorded, answers
         an open ask if there is one, and wakes the agents she named."""
         owner = str(self.cfg.get("user_id") or "")
@@ -321,8 +321,11 @@ class Door:
             return {"accepted": False}
         if message_id is not None and int(message_id) <= self.last_inbox_message_id() and self._inbox_has(f"discord:{message_id}"):
             return {"accepted": False, "duplicate": True}  # live delivery and a reconnect backfill can overlap
+        # A backfilled message keeps the time she SENT it, so order inside a
+        # backfill is hers, not the door's (measured 2026-09-20: identical ts).
+        ts = round(float(sent_at) if sent_at is not None else self.now(), 3)
         rec = {"id": f"discord:{message_id}" if message_id is not None else f"discord:{int(self.now() * 1000)}",
-               "ts": round(self.now(), 3), "from": "eschaton", "text": text[:4000], "answered": None}
+               "ts": ts, "from": "eschaton", "text": text[:4000], "answered": None}
         ask = self.open_ask()
         if ask is not None:
             rid, a = ask
@@ -389,7 +392,7 @@ def run_daemon():
             count = 0
             async for message in channel.history(**kwargs):
                 if message.author.id == user.id and (not after or message.id > after):
-                    await door["d"].inbound(message.author.id, message.content, message.id)
+                    await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp())
                     count += 1
             if count:
                 log(f"backfilled {count} message(s) missed while the gateway was down")
@@ -441,7 +444,7 @@ def run_daemon():
         if message.guild is not None:
             return  # DMs only; the guild is just the room the bot has to share with her
         try:
-            await door["d"].inbound(message.author.id, message.content, message.id)
+            await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp())
         except Exception as e:
             log(f"inbound failed: {e!r}")
 

@@ -231,6 +231,12 @@ class DoorTests(unittest.TestCase):
         self.assertEqual(len(list(self.ear.read_rings("beta"))), 1, "one ring, not two")
         self.assertEqual(len(self.ear.read_inbox()), 1)
 
+    def test_backfilled_messages_keep_the_time_she_sent_them(self):
+        door = self.door()
+        self.go(door.inbound("881729836371046492", "sent earlier", message_id=1550000000000000002, sent_at=1789926000.5))
+        row = self.ear.read_inbox()[-1]
+        self.assertEqual(row["ts"], 1789926000.5)
+
     def test_strangers_and_empty_messages_are_dropped(self):
         door = self.door()
         out = self.go(door.inbound("123", "hi", message_id=1))
