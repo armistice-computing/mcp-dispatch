@@ -222,6 +222,15 @@ class DoorTests(unittest.TestCase):
             f.write(json.dumps({"id": "discord:rest-backfill-x", "ts": 1.0, "from": "eschaton", "text": "x"}) + "\n")
         self.assertEqual(door.last_inbox_message_id(), 1550000000000000009)
 
+    def test_a_message_already_in_the_inbox_is_not_delivered_twice(self):
+        door = self.door()
+        first = self.go(door.inbound("881729836371046492", "once", message_id=1550000000000000001))
+        again = self.go(door.inbound("881729836371046492", "once", message_id=1550000000000000001))
+        self.assertTrue(first["accepted"])
+        self.assertEqual(again, {"accepted": False, "duplicate": True})
+        self.assertEqual(len(list(self.ear.read_rings("beta"))), 1, "one ring, not two")
+        self.assertEqual(len(self.ear.read_inbox()), 1)
+
     def test_strangers_and_empty_messages_are_dropped(self):
         door = self.door()
         out = self.go(door.inbound("123", "hi", message_id=1))

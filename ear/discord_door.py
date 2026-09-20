@@ -285,6 +285,13 @@ class Door:
             pass
         return newest
 
+    def _inbox_has(self, rid):
+        try:
+            with open(INBOX) as f:
+                return any(json.loads(l).get("id") == rid for l in f if l.strip())
+        except FileNotFoundError:
+            return False
+
     def open_ask(self):
         """The newest ask whose deadline is ahead and which nobody answered yet."""
         now = self.now()
@@ -312,6 +319,8 @@ class Door:
         text = str(text or "").strip()
         if not text:
             return {"accepted": False}
+        if message_id is not None and int(message_id) <= self.last_inbox_message_id() and self._inbox_has(f"discord:{message_id}"):
+            return {"accepted": False, "duplicate": True}  # live delivery and a reconnect backfill can overlap
         rec = {"id": f"discord:{message_id}" if message_id is not None else f"discord:{int(self.now() * 1000)}",
                "ts": round(self.now(), 3), "from": "eschaton", "text": text[:4000], "answered": None}
         ask = self.open_ask()
