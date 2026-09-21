@@ -52,12 +52,17 @@ class EscalationTests(unittest.TestCase):
         title, subtitle, text = self.shown[0]
         self.assertIn("from gamma", title); self.assertEqual(subtitle, "dispatch msg-1"); self.assertEqual(text, "Cell is down.")
 
-    def test_alarms_are_throttled_per_agent_per_hour(self):
-        for i in range(self.ear.ALARMS_PER_HOUR):
-            self.ear.alarm("gamma", f"alarm {i}")
+    def test_alarms_are_unlimited_by_default_and_throttled_only_by_config(self):
+        for i in range(5):
+            self.ear.alarm("gamma", f"alarm {i}")  # no config: no limit
+        with open(self.ear.EAR_CONFIG, "w") as f:
+            json.dump({"alarms_per_hour": 2}, f)
         with self.assertRaises(ValueError):
-            self.ear.alarm("gamma", "one too many")
+            self.ear.alarm("gamma", "over the configured limit")
         self.ear.alarm("beta", "a different agent is fine")
+        with open(self.ear.EAR_CONFIG, "w") as f:
+            json.dump({"alarms_per_hour": 0}, f)
+        self.ear.alarm("gamma", "zero means unlimited again")
 
     def test_an_ask_is_posted_with_its_reply_field(self):
         rec = self.ear.ask("gamma", "Ship it?", "yes", 5)

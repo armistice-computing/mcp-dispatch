@@ -82,7 +82,28 @@ BODY_MAX = 280
 ALARM_MAX = 500
 PREVIEW_CHARS = 120
 ASK_MAX_MINUTES = 240
-ALARMS_PER_HOUR = 3   # a bus she cannot silence stays quiet enough to be believed
+EAR_CONFIG = os.path.join(ROOT, "config.json")
+ALARMS_PER_HOUR_DEFAULT = 0  # 0 = no structural limit; alarm scarcity is etiquette, not enforcement (Eschaton, 9/21)
+
+
+def ear_config():
+    """~/.sophia/ear/config.json — the house's knobs. Keys: alarms_per_hour
+    (int, 0 = unlimited). Eschaton ruled 9/21 that alarm scarcity is a soft,
+    prompt-level norm for this hivemind: she likes hearing from us. The limit
+    stays available for a house that wants it."""
+    try:
+        with open(EAR_CONFIG) as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def alarms_per_hour():
+    try:
+        return max(0, int(ear_config().get("alarms_per_hour", ALARMS_PER_HOUR_DEFAULT)))
+    except (TypeError, ValueError):
+        return ALARMS_PER_HOUR_DEFAULT
 RESUME_COOLDOWN_S = 90  # one resume per sleeper until its session can register
 ANSWERS = os.path.join(ROOT, "answers")
 # The Discord door (Beta, 2026-09-19): Eschaton's second channel. dm() writes a
@@ -192,10 +213,12 @@ def alarm(frm, message, ref=None):
     if not body:
         raise ValueError("an alarm needs a message for Eschaton")
     ensure_dirs()
-    recent = _recent_alarms(frm, 3600)
-    if recent >= ALARMS_PER_HOUR:
-        raise ValueError(f"{frm} has sent {recent} alarms in the last hour (limit {ALARMS_PER_HOUR}); "
-                         "an alarm is for what a human must know now — send dispatch, or wait")
+    limit = alarms_per_hour()
+    if limit:
+        recent = _recent_alarms(frm, 3600)
+        if recent >= limit:
+            raise ValueError(f"{frm} has sent {recent} alarms in the last hour (limit {limit}, "
+                             f"set in {EAR_CONFIG}); send dispatch, or wait")
     rec = {"id": secrets.token_hex(6), "to": "eschaton", "from": frm, "ts": round(time.time(), 3),
            "priority": "alarm", "body": body, "ref": (ref and clean_body(ref)[:120]) or None}
     rec["sig"] = sign(rec)
