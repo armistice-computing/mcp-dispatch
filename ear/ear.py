@@ -383,15 +383,29 @@ def claude_transcript(session_id):
     return hits[0] if hits else None
 
 
+# Text in the user role that the harness or the house wrote, not the human.
+NOT_HUMAN_PREFIXES = ("<", "[Request interrupted", "[SYSTEM NOTIFICATION", "Caveat:",
+                      "This session is being continued", "EAR PEER NOTICE", "Another Claude session", "/")
+
+
+def _human_text(text):
+    text = str(text or "").strip()
+    return text if text and not text.startswith(NOT_HUMAN_PREFIXES) else None
+
+
 def typed_since(session_id, since_ts, offset=None):
-    """What the human typed into this Claude session since `since_ts` (epoch),
-    read from the transcript's queue-operation records, which Claude Code
-    writes at typing time even while a tool call is running (measured 9/19).
-    Returns (texts, new_offset); texts is [] when nothing was typed."""
+    """What the human typed into this Claude session since `since_ts` (epoch).
+    Two records carry it: a queue-operation enqueue, written at typing time
+    while a tool call is running (measured 9/19), and a plain user turn, which
+    is what typing becomes once the harness has parked a long tool call in the
+    background (Beta, 9/19: two real prompts went unseen by a listen()). Both
+    are read; the same text seen twice counts once; harness and house text in
+    the user role (task notifications, peer notices, continuation summaries)
+    never counts. Returns (texts, new_offset)."""
     path = claude_transcript(session_id) if session_id else None
     if not path:
         return [], offset
-    texts = []
+    texts, seen = [], set()
     try:
         with open(path) as f:
             f.seek(offset or 0)
@@ -400,17 +414,28 @@ def typed_since(session_id, since_ts, offset=None):
                 if not raw or not raw.endswith("\n"):
                     break
                 offset = f.tell()
-                if '"queue-operation"' not in raw or '"enqueue"' not in raw:
-                    continue
+                if "queue-operation" not in raw and '"user"' not in raw:
+                    continue  # cheap prefilter; spacing varies between writers
                 try:
                     e = json.loads(raw)
                 except Exception:
                     continue
-                if e.get("type") != "queue-operation" or e.get("operation") != "enqueue":
-                    continue
                 d = parse_ts(e.get("timestamp"))
-                if d is not None and d >= since_ts and e.get("content"):
-                    texts.append(str(e["content"]))
+                if d is None or d < since_ts:
+                    continue
+                text = None
+                if e.get("type") == "queue-operation" and e.get("operation") == "enqueue":
+                    text = _human_text(e.get("content"))
+                elif e.get("type") == "user" and not e.get("isSidechain"):
+                    content = (e.get("message") or {}).get("content")
+                    if isinstance(content, str):
+                        text = _human_text(content)
+                    elif isinstance(content, list) and content and all(
+                            isinstance(p, dict) and p.get("type") == "text" for p in content):
+                        text = _human_text(" ".join(p.get("text", "") for p in content))
+                if text and text not in seen:
+                    seen.add(text)
+                    texts.append(text)
     except OSError:
         pass
     return texts, offset

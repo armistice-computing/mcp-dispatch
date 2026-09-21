@@ -208,6 +208,22 @@ class EarTests(unittest.TestCase):
         self.assertEqual(self.ear.typed_since("s-typed", 0, off2)[0], [], "already read")
         since = self.ear.parse_ts("2026-09-19T15:02:00Z")
         self.assertEqual(self.ear.typed_since("s-typed", since, off)[0], [], "older than since")
+        # once the harness parks the tool call, typing becomes a plain user turn (Beta, 9/19);
+        # harness/house text in the user role never counts; a queued line delivered later counts once
+        def user(ts, content, **extra):
+            return json.dumps({"type": "user", "timestamp": ts, "message": {"role": "user", "content": content}, **extra}) + "\n"
+        with open(t, "a") as f:
+            f.write(user("2026-09-19T15:03:00Z", "hello im back"))
+            f.write(user("2026-09-19T15:03:05Z", [{"type": "tool_result", "tool_use_id": "x", "content": "ignored"}]))
+            f.write(user("2026-09-19T15:03:10Z", "<task-notification>done</task-notification>"))
+            f.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-09-19T15:03:20Z",
+                                "sessionId": "s-typed", "content": "EAR PEER NOTICE FROM DISCORD, NOT ESCHATON — wake ring"}) + "\n")
+            f.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "timestamp": "2026-09-19T15:03:30Z",
+                                "sessionId": "s-typed", "content": "and one more thing"}) + "\n")
+            f.write(user("2026-09-19T15:03:35Z", "and one more thing"))
+            f.write(user("2026-09-19T15:03:40Z", [{"type": "text", "text": "a text block turn"}]))
+        texts, _ = self.ear.typed_since("s-typed", 0, off2)
+        self.assertEqual(texts, ["hello im back", "and one more thing", "a text block turn"])
 
     def test_ask_posts_on_the_bus_and_answers_round_trip(self):
         rec = self.ear.ask("gamma", "Ship it?", "yes", 5, ref="msg-3")
