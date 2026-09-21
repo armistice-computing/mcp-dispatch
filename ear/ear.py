@@ -245,8 +245,13 @@ def _recent_alarms(frm, window_s):
 
 
 def default_ask_channel(frm):
-    """The phone when the asker may use the door, else the Mac."""
-    return "discord" if dm_granted(frm) else "notification"
+    """Both doors when the asker may use the phone, else the Mac. Gamma's
+    review (2026-09-21): a discord-only ask posted while the gateway is down
+    reaches nobody until its default applies — a question she never saw,
+    silently decided. Until the door has a week of clean uptime, a granted
+    sender's question goes to the phone AND the Mac; "discord" stays available
+    as an explicit choice."""
+    return "both" if dm_granted(frm) else "notification"
 
 
 def ask(frm, question, default, minutes, ref=None, channel=None):

@@ -23,6 +23,9 @@
   <true/>
   <key>ThrottleInterval</key>
   <integer>30</integer>
+  <!-- Interactive keeps the gateway socket out of App Nap (Gamma's review, 2026-09-21). -->
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>/Users/eschaton/.sophia/discord/daemon.log</string>
   <key>StandardErrorPath</key>

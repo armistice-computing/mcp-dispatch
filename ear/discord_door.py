@@ -60,6 +60,7 @@ POLL_S = 1.0
 # the last inbox line by REST, so nothing sent while it was deaf is lost.
 GATEWAY_DEAD_S = 120.0
 BACKFILL_LIMIT = 50
+ASK_BIND_WINDOW_S = 600.0  # an unreplied-to DM answers an ask only this soon after it, with nothing said between
 CHUNK = 2000  # Discord's hard limit per message
 SEEN_KEEP = 2000
 TOKEN_ACCOUNT, TOKEN_SERVICE = "sophia", "sophia-discord-bot"
@@ -167,8 +168,13 @@ class Door:
         return f"🔔 **alarm from {who}{tag}**\n{body}"
 
     async def send(self, text):
+        """Send, and return the Discord message id of the LAST part when the
+        sender gives one back (the daemon's does; tests' fake may not)."""
+        last = None
         for part in chunks(text):
-            await self._send(part)
+            sent = await self._send(part)
+            last = getattr(sent, "id", None)
+        return last
 
     # ---- outbound ------------------------------------------------------
     async def drain_outbox(self):
@@ -256,14 +262,15 @@ class Door:
                 seen.add(rid)  # hers to answer on the Mac; the phone stays quiet
                 continue
             try:
-                await self.send(self.render(rec, True))
+                sent_id = await self.send(self.render(rec, True))
             except Exception as e:
                 log(f"FAILED {kind} {rid}: {e!r} (will retry)")
                 break
             seen.add(rid)
             if kind == "ask":
                 self.state["asks"][rid] = {"from": rec.get("from"), "deadline": rec.get("deadline"),
-                                           "default": rec.get("default"), "body": rec.get("body", "")}
+                                           "default": rec.get("default"), "body": rec.get("body", ""),
+                                           "message_id": sent_id, "sent_at": self.now()}
             log(f"carried {kind} {rid} from {rec.get('from', '?')}")
             carried += 1
         self.state["seen"] = [i for i in self.state["seen"] if i in seen] + [i for i in seen if i not in self.state["seen"]]
@@ -308,10 +315,55 @@ class Door:
         _, rid, a = live[-1]
         return rid, a
 
+    def bind_ask(self, reply_to=None, now=None):
+        """Which open ask, if any, her message answers (Gamma's review, 2026-09-21:
+        a "lol" while "merge to main?" is open must not become the answer).
+        A reply-to on the ask's own Discord message binds outright. Otherwise
+        only the single open ask sent within the last ASK_BIND_WINDOW_S binds,
+        and only when she has sent nothing since it went out. Anything else is
+        a message, not an answer, and the ask waits for its default."""
+        now = self.now() if now is None else now
+        live = []
+        for rid, a in list(self.state["asks"].items()):
+            if float(a.get("deadline") or 0) <= now:
+                self.state["asks"].pop(rid, None)
+                continue
+            if ear.read_answer(rid) is None:
+                live.append((rid, a))
+        if not live:
+            return None
+        if reply_to is not None:
+            for rid, a in live:
+                if a.get("message_id") is not None and str(a["message_id"]) == str(reply_to):
+                    return rid, a
+            return None
+        if len(live) != 1:
+            return None
+        rid, a = live[0]
+        sent_at = float(a.get("sent_at") or 0)
+        if not sent_at or now - sent_at > ASK_BIND_WINDOW_S:
+            return None
+        if self._last_inbox_ts() > sent_at:
+            return None  # she has said something else since; do not guess
+        return rid, a
+
+    def _last_inbox_ts(self):
+        last = 0.0
+        try:
+            with open(INBOX) as f:
+                for line in f:
+                    try:
+                        last = max(last, float(json.loads(line).get("ts", 0)))
+                    except Exception:
+                        continue
+        except FileNotFoundError:
+            pass
+        return last
+
     # ---- inbound -------------------------------------------------------
-    async def inbound(self, author_id, text, message_id=None, sent_at=None):
+    async def inbound(self, author_id, text, message_id=None, sent_at=None, reply_to=None):
         """One message from Discord. Only hers counts; it is recorded, answers
-        an open ask if there is one, and wakes the agents she named."""
+        the open ask it is bound to (see bind_ask), and wakes the agents she named."""
         owner = str(self.cfg.get("user_id") or "")
         if not owner or str(author_id) != owner:
             log(f"dropped message from {author_id} (not the owner)")
@@ -326,7 +378,7 @@ class Door:
         ts = round(float(sent_at) if sent_at is not None else self.now(), 3)
         rec = {"id": f"discord:{message_id}" if message_id is not None else f"discord:{int(self.now() * 1000)}",
                "ts": ts, "from": "eschaton", "text": text[:4000], "answered": None}
-        ask = self.open_ask()
+        ask = self.bind_ask(reply_to, now=ts)
         if ask is not None:
             rid, a = ask
             ear.write_answer(rid, text, "discord")
@@ -363,7 +415,9 @@ class Door:
 def _client(cfg):
     import discord  # only the daemon needs it; tests never import it
     intents = discord.Intents.default()  # DMs need no privileged intent
-    return discord, discord.Client(intents=intents)
+    # Gamma's review: discord.py's 60 s heartbeat timeout plus a laptop's wifi
+    # power save is the usual cause of "gateway gone"; give it 120 s.
+    return discord, discord.Client(intents=intents, heartbeat_timeout=120.0)
 
 
 def run_daemon():
@@ -392,7 +446,8 @@ def run_daemon():
             count = 0
             async for message in channel.history(**kwargs):
                 if message.author.id == user.id and (not after or message.id > after):
-                    await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp())
+                    await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp(),
+                                            reply_to=getattr(message.reference, "message_id", None))
                     count += 1
             if count:
                 log(f"backfilled {count} message(s) missed while the gateway was down")
@@ -408,7 +463,7 @@ def run_daemon():
             return
 
         async def send(text):
-            await user.send(text)
+            return await user.send(text)
 
         door["d"] = Door(send, cfg)
         log(f"door open as {client.user} for user {user.id}")
@@ -438,13 +493,19 @@ def run_daemon():
         log("gateway session resumed")
 
     @client.event
+    async def on_disconnect():
+        # discord.py does not hand the close code here; latency and is_closed tell the rest
+        log(f"gateway disconnected (closed={client.is_closed()}, latency={client.latency})")
+
+    @client.event
     async def on_message(message):
         if door["d"] is None or client.user is None or message.author.id == client.user.id:
             return
         if message.guild is not None:
             return  # DMs only; the guild is just the room the bot has to share with her
         try:
-            await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp())
+            await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp(),
+                                    reply_to=getattr(message.reference, "message_id", None))
         except Exception as e:
             log(f"inbound failed: {e!r}")
 

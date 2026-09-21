@@ -41,6 +41,7 @@ class DoorTests(unittest.TestCase):
 
     async def fake_send(self, text):
         self.sent.append(text)
+        return type("Msg", (), {"id": 9_000_000 + len(self.sent)})()
 
     def door(self, **kw):
         return self.door_mod.Door(self.fake_send, cfg=kw.pop("cfg", self.cfg), **kw)
@@ -254,8 +255,9 @@ class DoorTests(unittest.TestCase):
         door = self.door()
         self.go(door.one_pass())
         # granted sender: default channel is the phone
-        phone = self.ear.ask("beta", "phone?", "no", 10)
+        phone = self.ear.ask("beta", "phone?", "no", 10, channel="discord")
         self.assertEqual(phone["channel"], "discord")
+        self.assertEqual(self.ear.ask("beta", "default?", "no", 10)["channel"], "both")
         mac = self.ear.ask("beta", "mac?", "no", 10, channel="notification")
         both = self.ear.ask("beta", "both?", "no", 10, channel="both")
         self.go(door.one_pass())
@@ -297,6 +299,47 @@ class DoorTests(unittest.TestCase):
         self.assertEqual([r["text"] for r in self.ear.read_inbox(since_ts=rows[0]["ts"])], ["second", "third"])
         os.remove(self.door_mod.INBOX)
         self.assertEqual(self.ear.read_inbox(), [])
+
+    def test_a_dm_binds_to_an_ask_only_by_reply_or_when_fresh_and_alone(self):
+        import itertools
+        ticks = itertools.count(1_789_000_000.0, 1.0)
+        door = self.door_mod.Door(self.fake_send, cfg=self.cfg, now=lambda: next(ticks))
+        self.go(door.one_pass())
+        ask = self.ear.ask("beta", "merge to main?", "no", 10)
+        self.go(door.one_pass())
+        sent_id = self.door_mod.load_state()["asks"][ask["id"]]["message_id"]
+        self.assertIsNotNone(sent_id)
+        # past the window, a plain DM is a message, not an answer
+        for _ in range(int(self.door_mod.ASK_BIND_WINDOW_S) + 5):
+            next(ticks)
+        self.go(door.inbound("881729836371046492", "lol", message_id=1))
+        self.assertIsNone(self.ear.read_answer(ask["id"]), "'lol' long after the ask is a message, not an answer")
+        # but a reply-to on the ask's own message binds at any time before the deadline
+        out = self.go(door.inbound("881729836371046492", "yes, merge", message_id=2, reply_to=sent_id))
+        self.assertEqual(out["answered"], ask["id"])
+        self.assertEqual(self.ear.read_answer(ask["id"])["answer"], "yes, merge")
+        # a second ask: the first plain DM soon after, with nothing said since, binds
+        ask2 = self.ear.ask("beta", "ship tonight?", "no", 10)
+        self.go(door.one_pass())
+        out = self.go(door.inbound("881729836371046492", "yes", message_id=3))
+        self.assertEqual(out["answered"], ask2["id"])
+        # a stale ask (sent long ago) does not grab a plain DM
+        ask3 = self.ear.ask("beta", "old question?", "no", 240)
+        self.go(door.one_pass())
+        for _ in range(int(self.door_mod.ASK_BIND_WINDOW_S) + 5):
+            next(ticks)
+        out = self.go(door.inbound("881729836371046492", "hey", message_id=4))
+        self.assertIsNone(out["answered"])
+        # two open asks at once: a plain DM binds to neither
+        ask4 = self.ear.ask("beta", "a?", "no", 10)
+        ask5 = self.ear.ask("beta", "b?", "no", 10)
+        self.go(door.one_pass())
+        out = self.go(door.inbound("881729836371046492", "sure", message_id=5))
+        self.assertIsNone(out["answered"])
+
+    def test_granted_askers_default_to_both_doors(self):
+        self.assertEqual(self.ear.default_ask_channel("beta"), "both")
+        self.assertEqual(self.ear.default_ask_channel("gamma"), "notification")
 
     def test_answered_ask_is_not_answered_again_by_the_next_reply(self):
         door = self.door()
