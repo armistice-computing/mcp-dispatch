@@ -315,24 +315,27 @@ class EarTests(unittest.TestCase):
         self.assertEqual(self.ear.load_state()["delivered"][line["id"]]["via"], "claude-inbox")
         self.assertEqual(self.calls_made(), [], "not codex")
 
-    def test_two_wakes_in_one_pass_resume_a_sleeper_once(self):
+    def test_two_wakes_resume_a_sleeper_once_while_it_runs_and_again_after_it_exits(self):
+        import time as _t
         stub = os.path.join(self.td.name, "claude")
-        with open(stub, "w") as f:
-            f.write("#!/bin/sh\nprintf 'x\\n' >> " + os.path.join(self.td.name, "claude-calls") + "\n")
+        with open(stub, "w") as f:  # the resumed session runs for a moment, then exits
+            f.write("#!/bin/sh\nprintf 'x\\n' >> " + os.path.join(self.td.name, "claude-calls") + "\nsleep 1\n")
         os.chmod(stub, 0o755); self.ear.CLAUDE_BIN = stub
         self._fake_claude("s-dead", live_pid=None)
         self.register("beta", harness="claude", session_id="s-dead", sleeper=True)
         self.ear.one_pass()
         self.ear.ring("beta", "gamma", "one", "wake"); self.ear.ring("beta", "alpha", "two", "wake")
         self.ear.one_pass(); self.ear.one_pass()
-        import time as _t
-        for _ in range(20):
-            if os.path.exists(os.path.join(self.td.name, "claude-calls")): break
-            _t.sleep(0.1)
-        _t.sleep(0.2)
-        self.assertEqual(open(os.path.join(self.td.name, "claude-calls")).read().count("x"), 1, "one resume, not two")
+        _t.sleep(0.3)
+        self.assertEqual(open(os.path.join(self.td.name, "claude-calls")).read().count("x"), 1, "one resume while it runs")
         with open(self.ear.LOG) as f:
-            self.assertIn("already being resumed", f.read())
+            self.assertIn("is still running; this ring rides the hook", f.read())
+        # the resumed session exits; a later ring must resume again (beta-watch's lost hour, 9/21)
+        self.ear.RESUME_GRACE_S = 0
+        _t.sleep(1.3)
+        self.ear.ring("beta", "gamma", "three", "wake"); self.ear.one_pass()
+        _t.sleep(0.3)
+        self.assertEqual(open(os.path.join(self.td.name, "claude-calls")).read().count("x"), 2, "resumed again once it had exited")
 
     def test_a_sleeper_never_takes_a_name_a_live_session_holds(self):
         stub = os.path.join(self.td.name, "claude")

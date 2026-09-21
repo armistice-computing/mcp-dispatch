@@ -104,7 +104,7 @@ def alarms_per_hour():
         return max(0, int(ear_config().get("alarms_per_hour", ALARMS_PER_HOUR_DEFAULT)))
     except (TypeError, ValueError):
         return ALARMS_PER_HOUR_DEFAULT
-RESUME_COOLDOWN_S = 90  # one resume per sleeper until its session can register
+RESUME_GRACE_S = 5  # a just-spawned resume may not have registered yet; after that, liveness decides
 ANSWERS = os.path.join(ROOT, "answers")
 # The Discord door (Beta, 2026-09-19): Eschaton's second channel. dm() writes a
 # signed note to the outbox; the door daemon (discord_door.py, its own launchd
@@ -823,23 +823,57 @@ def resume_sleeper(agent, rec, line, verified):
     logpath = os.path.join(SLEEPERS, f"{agent}-{int(time.time())}.log")
     text = notice(line, verified)
     if agent_name_held_live(agent, except_session=rec.get("session_id") or rec.get("thread")):
-        return False, f"{agent}'s name is held by a live session; not resuming under it"
+        return False, f"{agent}'s name is held by a live session; not resuming under it", None
     if rec.get("harness") == "claude" and rec.get("session_id"):
         sid = rec["session_id"]
         if claude_session_live(sid):
-            return False, "claude session is live; the hook delivers instead"
+            return False, "claude session is live; the hook delivers instead", None
         transcript = claude_transcript(sid)
         if not transcript:
-            return False, f"no transcript for {sid}"
+            return False, f"no transcript for {sid}", None
         pid = _spawn_detached([CLAUDE_BIN, "-p", "--resume", sid, text], last_cwd(transcript), logpath, agent)
-        return True, f"claude -p --resume {sid[:8]} (pid {pid}, log {os.path.basename(logpath)})"
+        return True, f"claude -p --resume {sid[:8]} (pid {pid}, log {os.path.basename(logpath)})", pid
     if rec.get("harness") == "codex" and rec.get("thread"):
         if codex_thread_live(rec["thread"]):
-            return False, "codex thread is live; the queue delivers instead"
+            return False, "codex thread is live; the queue delivers instead", None
         # flags go before the subcommand (Beta, 9/8); the trust check would otherwise refuse a bare cwd
         pid = _spawn_detached([CODEX_BIN, "exec", "--skip-git-repo-check", "resume", rec["thread"], text], HOME, logpath, agent)
-        return True, f"codex exec resume {rec['thread'][:8]} (pid {pid}, log {os.path.basename(logpath)})"
-    return False, "no resumable recipe"
+        return True, f"codex exec resume {rec['thread'][:8]} (pid {pid}, log {os.path.basename(logpath)})", pid
+    return False, "no resumable recipe", None
+
+
+def _pid_alive(pid):
+    """Alive, and not a zombie of ours: a detached child the daemon never
+    waited on keeps its pid until reaped, and kill(pid, 0) would say alive."""
+    try:
+        pid = int(pid)
+    except Exception:
+        return False
+    try:
+        reaped, _status = os.waitpid(pid, os.WNOHANG)
+        if reaped == pid:
+            return False  # our child, just reaped: it had exited
+    except ChildProcessError:
+        pass  # not our child (daemon restarted since); fall through to the signal probe
+    except Exception:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except Exception:
+        return False
+
+
+def resume_in_progress(entry, now):
+    """Is an earlier resume of this sleeper still running? Liveness of the
+    spawned process decides, with a short grace after the spawn. A time window
+    alone let beta-watch's ring wait an hour after its resume had exited in
+    forty seconds (Beta, 9/21): no process, no hook, nobody home."""
+    if not isinstance(entry, dict):
+        return False
+    if now - float(entry.get("at") or 0) < RESUME_GRACE_S:
+        return True
+    return _pid_alive(entry.get("pid"))
 
 
 def one_pass(now=None):
@@ -878,15 +912,14 @@ def one_pass(now=None):
                                 (r.get("harness") == "claude" and r.get("session_id") and not claude_session_live(r["session_id"]))
                                 or (r.get("harness") == "codex" and r.get("thread") and not codex_thread_live(r["thread"]))):
                             resuming = st.setdefault("resuming", {})
-                            since = now - float(resuming.get(agent) or 0)
-                            if since < RESUME_COOLDOWN_S:
+                            if resume_in_progress(resuming.get(agent), now):
                                 rec["via"] = None
-                                log(f"{agent} is already being resumed ({int(since)}s ago); this ring rides the hook")
+                                log(f"{agent}'s earlier resume (pid {resuming[agent].get('pid')}) is still running; this ring rides the hook")
                             else:
-                                ok, info = resume_sleeper(agent, r, line, verified)
+                                ok, info, pid = resume_sleeper(agent, r, line, verified)
                                 rec["via"] = "resume" if ok else None
                                 if ok:
-                                    resuming[agent] = now
+                                    resuming[agent] = {"pid": pid, "at": now}
                                 log(f"{'resumed' if ok else 'FAILED to resume'} sleeper {agent}: {info}")
                         elif r and r.get("harness") == "codex" and r.get("thread"):
                             ok, info = deliver_codex(r, line, verified)
