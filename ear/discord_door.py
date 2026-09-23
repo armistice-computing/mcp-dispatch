@@ -24,6 +24,8 @@ Runtime state under ~/.sophia/discord/:
   outbox/          signed dm records written by ear.dm(); moved to delivered/
   delivered/       every record the door carried, for the log
   inbox.jsonl      one line per message she sent, newest last
+  attachments/     images and PDFs she sent, one folder per Discord message id;
+                   the inbox line names each saved path
   state.json       ids already carried off the escalation bus; open asks
   door.log / daemon.log
 
@@ -47,6 +49,7 @@ DISCORD = ear.DISCORD
 OUTBOX = ear.DISCORD_OUTBOX
 DELIVERED = os.path.join(DISCORD, "delivered")
 INBOX = os.path.join(DISCORD, "inbox.jsonl")
+ATTACHMENTS = os.path.join(DISCORD, "attachments")
 STATE = os.path.join(DISCORD, "state.json")
 LOG = os.path.join(DISCORD, "door.log")
 ESCALATION = ear.ESCALATION
@@ -63,6 +66,12 @@ BACKFILL_LIMIT = 50
 ASK_BIND_WINDOW_S = 600.0  # an unreplied-to DM answers an ask only this soon after it, with nothing said between
 CHUNK = 2000  # Discord's hard limit per message
 SEEN_KEEP = 2000
+# What she may hand the house through the door (her ask, 2026-09-22): images
+# and PDFs, from her only, bounded. SVG is left out on purpose: it is a script
+# container wearing an image's name.
+ATTACH_MAX_BYTES = 25 * 1024 * 1024
+ATTACH_MAX_COUNT = 10
+ATTACH_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".tif", ".tiff", ".bmp", ".pdf"}
 TOKEN_ACCOUNT, TOKEN_SERVICE = "sophia", "sophia-discord-bot"
 NO_TOKEN_RETRY_S = 60.0
 
@@ -150,6 +159,18 @@ class Door:
         self.cfg = ear.discord_config() if cfg is None else cfg
         self.now = now or time.time
         self.state = load_state()
+        self._locks = {}
+
+    def _inbound_lock(self):
+        """One lock per event loop. Live delivery and a reconnect backfill are
+        separate tasks; without this both can pass the duplicate check before
+        either writes the inbox line (angel review, 2026-09-23)."""
+        loop = asyncio.get_running_loop()
+        lock = self._locks.get(id(loop))
+        if lock is None:
+            self._locks = {id(loop): asyncio.Lock()}
+            lock = self._locks[id(loop)]
+        return lock
 
     # ---- rendering -----------------------------------------------------
     def render(self, rec, verified):
@@ -162,9 +183,16 @@ class Door:
             solo = senders == [str(who).lower()]
             return body if (solo and verified) else f"**{who}{tag}**\n{body}"
         if kind == "ask":
-            where = "reply here" if rec.get("channel") == "discord" else "reply here or in the notification"
-            return (f"❓ **{who} asks{tag}**\n{body}\n"
-                    f"_default “{rec.get('default', '')}” in {rec.get('minutes', '?')} min — {where}_")
+            # Her rule (2026-09-23): she answers by Discord's reply-to, so the
+            # message says so up front, with the clock time the default lands.
+            try:
+                until = time.strftime("%H:%M", time.localtime(float(rec["deadline"])))
+            except Exception:
+                until = None
+            when = f"by {until} ({rec.get('minutes', '?')} min)" if until else f"within {rec.get('minutes', '?')} min"
+            also = "" if rec.get("channel") == "discord" else " (or in the Mac notification)"
+            return (f"❓ **QUESTION from {who}{tag}** — reply to this message to answer{also}\n{body}\n"
+                    f"_if no answer {when}: “{rec.get('default', '')}”_")
         return f"🔔 **alarm from {who}{tag}**\n{body}"
 
     async def send(self, text):
@@ -360,17 +388,64 @@ class Door:
             pass
         return last
 
+    # ---- attachments ---------------------------------------------------
+    async def save_attachments(self, attachments, message_id):
+        """Save the images and PDFs on one of her messages under
+        attachments/<message_id>/. Each attachment only needs .filename,
+        .size, .content_type and an async .save(path), which is what
+        discord.Attachment has. Returns one entry per attachment: saved ones
+        carry a path, refused ones carry the reason."""
+        out = []
+        folder = os.path.join(ATTACHMENTS, str(message_id if message_id is not None else int(self.now() * 1000)))
+        for i, att in enumerate(list(attachments or [])):
+            name = getattr(att, "filename", "") or "file"
+            size = int(getattr(att, "size", 0) or 0)
+            ctype = (getattr(att, "content_type", "") or "").split(";")[0].strip().lower()
+            entry = {"name": name, "type": ctype or None, "size": size}
+            reason = attachment_refusal(name, ctype, size, i)
+            if reason:
+                entry["skipped"] = reason
+                log(f"attachment {name!r} skipped: {reason}")
+                out.append(entry)
+                continue
+            path = os.path.join(folder, f"{i + 1:02d}-{safe_filename(name)}")
+            part = path + ".part"
+            try:
+                os.makedirs(folder, exist_ok=True)
+                await att.save(part)
+                if os.path.getsize(part) > ATTACH_MAX_BYTES:
+                    raise ValueError("larger than the limit once downloaded")
+                os.replace(part, path)
+                entry["path"] = path
+                log(f"attachment saved: {path} ({size} bytes)")
+            except Exception as e:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                entry["skipped"] = f"save failed: {e!r}"[:200]
+                log(f"attachment {name!r} failed: {e!r}")
+            out.append(entry)
+        return out
+
     # ---- inbound -------------------------------------------------------
-    async def inbound(self, author_id, text, message_id=None, sent_at=None, reply_to=None):
-        """One message from Discord. Only hers counts; it is recorded, answers
-        the open ask it is bound to (see bind_ask), and wakes the agents she named."""
+    async def inbound(self, author_id, text, message_id=None, sent_at=None, reply_to=None, attachments=None):
+        """One message from Discord. Only hers counts; it is recorded (with any
+        images or PDFs saved beside the inbox), answers the open ask it is
+        bound to (see bind_ask), and wakes the agents she named."""
         owner = str(self.cfg.get("user_id") or "")
         if not owner or str(author_id) != owner:
             log(f"dropped message from {author_id} (not the owner)")
             return {"accepted": False}
         text = str(text or "").strip()
-        if not text:
+        attachments = list(attachments or [])
+        if not text and not attachments:
             return {"accepted": False}
+        async with self._inbound_lock():
+            return await self._inbound_owned(text, message_id, sent_at, reply_to, attachments)
+
+    async def _inbound_owned(self, text, message_id, sent_at, reply_to, attachments):
+        """inbound() after the owner check, under the inbound lock."""
         if message_id is not None and int(message_id) <= self.last_inbox_message_id() and self._inbox_has(f"discord:{message_id}"):
             return {"accepted": False, "duplicate": True}  # live delivery and a reconnect backfill can overlap
         # A backfilled message keeps the time she SENT it, so order inside a
@@ -378,10 +453,23 @@ class Door:
         ts = round(float(sent_at) if sent_at is not None else self.now(), 3)
         rec = {"id": f"discord:{message_id}" if message_id is not None else f"discord:{int(self.now() * 1000)}",
                "ts": ts, "from": "eschaton", "text": text[:4000], "answered": None}
-        ask = self.bind_ask(reply_to, now=ts)
+        if attachments:
+            # an attachment problem must never cost her the message itself
+            try:
+                rec["attachments"] = await self.save_attachments(attachments, message_id)
+            except Exception as e:
+                log(f"attachments on {rec['id']} failed as a whole: {e!r}")
+                rec["attachments"] = [{"name": getattr(a, "filename", "file"), "skipped": f"save failed: {e!r}"[:200]}
+                                      for a in attachments]
+        # A reply-to on the question answers it, words or only a picture. A
+        # picture with no words and no reply-to is never an answer.
+        ask = self.bind_ask(reply_to, now=ts) if (text or reply_to is not None) else None
         if ask is not None:
             rid, a = ask
-            ear.write_answer(rid, text, "discord")
+            saved = [a["path"] for a in rec.get("attachments", []) if a.get("path")]
+            answer = (text + (" " if text and saved else "") +
+                      ("[attached: " + ", ".join(saved) + "]" if saved else "")) or "[an attachment that could not be saved]"
+            ear.write_answer(rid, answer, "discord")
             rec["answered"] = rid
             self.state["asks"].pop(rid, None)
             log(f"ask {rid} answered on Discord")
@@ -391,7 +479,12 @@ class Door:
         rung = []
         for agent in self.cfg.get("wake") or []:
             try:
-                body = ear.preview(("answered " + rec["answered"] + ": " if rec["answered"] else "Eschaton on Discord: ") + text)
+                said = text
+                if rec.get("attachments"):
+                    names = ", ".join(a["name"] for a in rec["attachments"] if a.get("path"))
+                    note = f"[{len([a for a in rec['attachments'] if a.get('path')])} attachment(s){': ' + names if names else ''}]"
+                    said = (text + " " + note).strip()
+                body = ear.preview(("answered " + rec["answered"] + ": " if rec["answered"] else "Eschaton on Discord: ") + said)
                 ear.ring(agent, "discord", body, "wake", ref=rec["id"])
                 rung.append(agent)
             except Exception as e:
@@ -401,13 +494,39 @@ class Door:
                 await self.send(f"✓ that answered {self.state.get('asks', {}).get(rec['answered'], {}).get('from') or ask[1].get('from', '?')}'s question")
             except Exception:
                 pass
-        return {"accepted": True, "answered": rec["answered"], "rung": rung, "id": rec["id"]}
+        return {"accepted": True, "answered": rec["answered"], "rung": rung, "id": rec["id"],
+                "attachments": rec.get("attachments", [])}
 
     async def one_pass(self):
         n = await self.drain_outbox()
         n += await self.tee_escalation()
         save_state(self.state)
         return n
+
+
+def safe_filename(name):
+    """Her filename, reduced to something that cannot climb out of its folder."""
+    base = os.path.basename(str(name).replace("\\", "/")) or "file"
+    kept = "".join(c if (c.isalnum() or c in "._-") else "_" for c in base).lstrip(".")
+    return (kept or "file")[:120]
+
+
+def attachment_refusal(name, ctype, size, index):
+    """Why an attachment is not saved, or None when it is."""
+    if index >= ATTACH_MAX_COUNT:
+        return f"more than {ATTACH_MAX_COUNT} attachments on one message"
+    if size > ATTACH_MAX_BYTES:
+        return f"larger than {ATTACH_MAX_BYTES // (1024 * 1024)} MB"
+    ext = os.path.splitext(str(name))[1].lower()
+    if ctype:
+        if ctype == "image/svg+xml":
+            return "SVG is not accepted"
+        if not (ctype.startswith("image/") or ctype == "application/pdf"):
+            return f"only images and PDFs ({ctype})"
+        return None
+    if ext not in ATTACH_EXTS:
+        return f"only images and PDFs ({ext or 'no extension'})"
+    return None
 
 
 # ---- the Discord side ---------------------------------------------------
@@ -447,7 +566,8 @@ def run_daemon():
             async for message in channel.history(**kwargs):
                 if message.author.id == user.id and (not after or message.id > after):
                     await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp(),
-                                            reply_to=getattr(message.reference, "message_id", None))
+                                            reply_to=getattr(message.reference, "message_id", None),
+                                            attachments=message.attachments)
                     count += 1
             if count:
                 log(f"backfilled {count} message(s) missed while the gateway was down")
@@ -505,7 +625,8 @@ def run_daemon():
             return  # DMs only; the guild is just the room the bot has to share with her
         try:
             await door["d"].inbound(message.author.id, message.content, message.id, message.created_at.timestamp(),
-                                    reply_to=getattr(message.reference, "message_id", None))
+                                    reply_to=getattr(message.reference, "message_id", None),
+                                    attachments=message.attachments)
         except Exception as e:
             log(f"inbound failed: {e!r}")
 

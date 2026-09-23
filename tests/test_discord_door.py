@@ -135,7 +135,12 @@ class DoorTests(unittest.TestCase):
         self.go(door.one_pass())
         self.assertEqual(len(self.sent), 2)
         self.assertIn("🔔 **alarm from gamma**\ncell down", self.sent)
-        self.assertTrue(any(s.startswith("❓ **beta asks**\npush the tour to 3?") and "default “no” in 10 min" in s for s in self.sent))
+        q = [s for s in self.sent if s.startswith("❓ **QUESTION from beta**")]
+        self.assertEqual(len(q), 1, self.sent)
+        self.assertIn("reply to this message to answer", q[0])
+        self.assertIn("\npush the tour to 3?\n", q[0])
+        until = time.strftime("%H:%M", time.localtime(float(ask["deadline"])))
+        self.assertTrue(q[0].endswith(f"_if no answer by {until} (10 min): “no”_"), q[0])
         # the escalation daemon moves the files; a second pass carries nothing twice
         esc_delivered = os.path.join(self.ear.ESCALATION, "delivered")
         os.makedirs(esc_delivered, exist_ok=True)
@@ -251,6 +256,155 @@ class DoorTests(unittest.TestCase):
         out = self.go(door.inbound("881729836371046492", "hi", message_id=3))
         self.assertFalse(out["accepted"])
 
+    # ---- attachments -----------------------------------------------------
+    class FakeAttachment:
+        """Just what the door uses of discord.Attachment."""
+        def __init__(self, filename, content_type, data=b"x", size=None, fail=False):
+            self.filename, self.content_type, self.data, self.fail = filename, content_type, data, fail
+            self.size = len(data) if size is None else size
+            self.saved_to = None
+
+        async def save(self, fp):
+            if self.fail:
+                raise OSError("cdn went away")
+            self.saved_to = fp
+            with open(fp, "wb") as f:
+                f.write(self.data)
+
+    def test_her_images_and_pdfs_are_saved_and_named_in_the_inbox(self):
+        door = self.door()
+        A = self.FakeAttachment
+        png, pdf = A("V on stage.png", "image/png", b"PNG!"), A("candidacy.pdf", "application/pdf", b"%PDF")
+        out = self.go(door.inbound("881729836371046492", "for the site", message_id=777, attachments=[png, pdf]))
+        self.assertTrue(out["accepted"])
+        folder = os.path.join(self.door_mod.ATTACHMENTS, "777")
+        self.assertEqual(sorted(os.listdir(folder)), ["01-V_on_stage.png", "02-candidacy.pdf"])
+        with open(os.path.join(folder, "02-candidacy.pdf"), "rb") as f:
+            self.assertEqual(f.read(), b"%PDF")
+        rec = self.ear.read_inbox()[-1]
+        self.assertEqual([a["path"] for a in rec["attachments"]],
+                         [os.path.join(folder, "01-V_on_stage.png"), os.path.join(folder, "02-candidacy.pdf")])
+        ring = list(self.ear.read_rings("beta"))[-1]
+        self.assertIn("2 attachment(s)", json.dumps(ring))
+
+    def test_a_picture_with_no_words_is_accepted_but_never_answers_an_ask(self):
+        door = self.door()
+        self.go(door.one_pass())
+        ask = self.ear.ask("beta", "ship tonight?", "no", 10)
+        self.go(door.one_pass())
+        out = self.go(door.inbound("881729836371046492", "", message_id=50,
+                                   attachments=[self.FakeAttachment("a.jpg", "image/jpeg")]))
+        self.assertTrue(out["accepted"])
+        self.assertIsNone(out["answered"])
+        self.assertIsNone(self.ear.read_answer(ask["id"]))
+
+    def test_attachments_outside_the_grant_are_skipped_with_a_reason(self):
+        door = self.door()
+        A = self.FakeAttachment
+        big = A("huge.png", "image/png", b"x", size=self.door_mod.ATTACH_MAX_BYTES + 1)
+        atts = [A("run.sh", "text/x-shellscript"), A("logo.svg", "image/svg+xml"), big,
+                A("../../escape.pdf", "application/pdf", b"%PDF"), A("noext", None), A("scan.HEIC", None),
+                A("gone.jpg", "image/jpeg", fail=True)]
+        out = self.go(door.inbound("881729836371046492", "mixed bag", message_id=90, attachments=atts))
+        got = {a["name"]: a for a in out["attachments"]}
+        for name in ("run.sh", "logo.svg", "huge.png", "noext", "gone.jpg"):
+            self.assertIn("skipped", got[name], name)
+            self.assertNotIn("path", got[name], name)
+        # a hostile filename lands inside its own folder, flattened
+        esc = got["../../escape.pdf"]["path"]
+        self.assertEqual(os.path.dirname(esc), os.path.join(self.door_mod.ATTACHMENTS, "90"))
+        self.assertTrue(os.path.basename(esc).endswith("escape.pdf"))
+        # no content type, but an image extension, is enough
+        self.assertIn("path", got["scan.HEIC"])
+        # a failed download leaves no half file behind
+        self.assertFalse(any(f.endswith(".part") for f in os.listdir(os.path.join(self.door_mod.ATTACHMENTS, "90"))))
+
+    def test_more_than_the_count_limit_are_skipped(self):
+        door = self.door()
+        n = self.door_mod.ATTACH_MAX_COUNT + 2
+        atts = [self.FakeAttachment(f"p{i}.jpg", "image/jpeg") for i in range(n)]
+        out = self.go(door.inbound("881729836371046492", "", message_id=91, attachments=atts))
+        saved = [a for a in out["attachments"] if a.get("path")]
+        self.assertEqual(len(saved), self.door_mod.ATTACH_MAX_COUNT)
+
+    def test_strangers_attachments_are_never_downloaded(self):
+        door = self.door()
+        att = self.FakeAttachment("a.png", "image/png")
+        out = self.go(door.inbound("123", "", message_id=92, attachments=[att]))
+        self.assertFalse(out["accepted"])
+        self.assertIsNone(att.saved_to)
+        self.assertFalse(os.path.exists(self.door_mod.ATTACHMENTS))
+
+    def test_a_duplicate_delivery_does_not_download_twice(self):
+        door = self.door()
+        first = self.FakeAttachment("a.png", "image/png")
+        self.go(door.inbound("881729836371046492", "pic", message_id=93, attachments=[first]))
+        again = self.FakeAttachment("a.png", "image/png")
+        out = self.go(door.inbound("881729836371046492", "pic", message_id=93, attachments=[again]))
+        self.assertTrue(out.get("duplicate"))
+        self.assertIsNone(again.saved_to)
+
+    def test_a_picture_sent_as_a_reply_to_a_question_answers_it(self):
+        door = self.door()
+        self.go(door.one_pass())
+        ask = self.ear.ask("beta", "which cover?", "the first", 10)
+        self.go(door.one_pass())
+        sent_id = self.door_mod.load_state()["asks"][ask["id"]]["message_id"]
+        out = self.go(door.inbound("881729836371046492", "", message_id=60, reply_to=sent_id,
+                                   attachments=[self.FakeAttachment("cover-b.jpg", "image/jpeg")]))
+        self.assertEqual(out["answered"], ask["id"])
+        answer = self.ear.read_answer(ask["id"])["answer"]
+        self.assertTrue(answer.startswith("[attached: ") and answer.endswith("01-cover-b.jpg]"), answer)
+        # words and a picture together: both reach the asker
+        ask2 = self.ear.ask("beta", "and the back?", "none", 10)
+        self.go(door.one_pass())
+        sent2 = self.door_mod.load_state()["asks"][ask2["id"]]["message_id"]
+        self.go(door.inbound("881729836371046492", "this one", message_id=61, reply_to=sent2,
+                             attachments=[self.FakeAttachment("back.png", "image/png")]))
+        answer2 = self.ear.read_answer(ask2["id"])["answer"]
+        self.assertTrue(answer2.startswith("this one [attached: "), answer2)
+
+    def test_a_broken_attachment_folder_never_costs_her_the_message(self):
+        # angel review 2026-09-23: a file squatting where the folder goes used to
+        # throw before the inbox line was written, losing her words too
+        door = self.door()
+        os.makedirs(self.door_mod.ATTACHMENTS, exist_ok=True)
+        with open(os.path.join(self.door_mod.ATTACHMENTS, "94"), "w") as f:
+            f.write("not a folder")
+        out = self.go(door.inbound("881729836371046492", "keep these words", message_id=94,
+                                   attachments=[self.FakeAttachment("a.png", "image/png")]))
+        self.assertTrue(out["accepted"])
+        rec = self.ear.read_inbox()[-1]
+        self.assertEqual(rec["text"], "keep these words")
+        self.assertIn("skipped", rec["attachments"][0])
+        self.assertTrue(list(self.ear.read_rings("beta")))
+
+    def test_live_and_backfill_at_once_record_one_message(self):
+        # angel review 2026-09-23: the duplicate check and the append are one step
+        door = self.door()
+
+        class Slow(self.FakeAttachment):
+            async def save(self, fp):
+                await asyncio.sleep(0.05)
+                await super().save(fp)
+
+        async def both():
+            return await asyncio.gather(
+                door.inbound("881729836371046492", "same", message_id=95, attachments=[Slow("a.png", "image/png")]),
+                door.inbound("881729836371046492", "same", message_id=95, attachments=[Slow("a.png", "image/png")]))
+        first, second = self.go(both())
+        self.assertEqual(sorted([bool(first["accepted"]), bool(second["accepted"])]), [False, True])
+        self.assertEqual(len([r for r in self.ear.read_inbox() if r["id"] == "discord:95"]), 1)
+        self.assertEqual(len(list(self.ear.read_rings("beta"))), 1)
+
+    def test_a_file_bigger_than_it_claimed_is_removed_after_download(self):
+        # discord.py buffers the whole body, so this check is defense in depth, not a preflight
+        door = self.door()
+        liar = self.FakeAttachment("liar.png", "image/png", b"x" * (self.door_mod.ATTACH_MAX_BYTES + 1), size=100)
+        out = self.go(door.inbound("881729836371046492", "", message_id=96, attachments=[liar]))
+        self.assertIn("skipped", out["attachments"][0])
+        self.assertEqual(os.listdir(os.path.join(self.door_mod.ATTACHMENTS, "96")), [])
+
     def test_ask_channel_routes_to_the_phone_the_mac_or_both(self):
         door = self.door()
         self.go(door.one_pass())
@@ -266,7 +420,10 @@ class DoorTests(unittest.TestCase):
         self.assertIn("both?", texts)
         self.assertNotIn("mac?", texts, "a notification-only ask never reaches the phone")
         self.assertIn(mac["id"], self.door_mod.load_state()["seen"])
-        self.assertTrue(any("phone?" in s and s.endswith("— reply here_") for s in self.sent), self.sent)
+        phone_q = [s for s in self.sent if "phone?" in s][0]
+        self.assertIn("reply to this message to answer\n", phone_q, "a phone-only ask does not mention the Mac")
+        both_q = [s for s in self.sent if "both?" in s][0]
+        self.assertIn("(or in the Mac notification)", both_q)
         # ungranted sender: default is the Mac, and the phone is refused
         ungranted = self.ear.ask("gamma", "gamma?", "no", 10)
         self.assertEqual(ungranted["channel"], "notification")
