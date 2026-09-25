@@ -387,6 +387,43 @@ class EarTests(unittest.TestCase):
         self.assertEqual(shown, 3, "each ring shown exactly once across concurrent hooks")
         self.assertEqual(sum("a ring is a bell" in o for o in outs), 1, "the preamble once")
 
+    def test_kimi_and_agy_sleepers_resume_with_their_own_verbs(self):
+        # Kimi (Zeta) and agy (Eta), 9/25: no live injection, so a wake is a resume
+        # of a session no process holds. Stubs record argv; homes point at the temp dir.
+        kcalls, acalls = os.path.join(self.td.name, "kimi.calls"), os.path.join(self.td.name, "agy.calls")
+        for name, calls in (("kimi", kcalls), ("agy", acalls)):
+            stub = os.path.join(self.td.name, name)
+            with open(stub, "w") as f:
+                f.write("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + calls + "\n")
+            os.chmod(stub, 0o755)
+        self.ear.KIMI_BIN = os.path.join(self.td.name, "kimi")
+        self.ear.AGY_BIN = os.path.join(self.td.name, "agy")
+        self.ear.KIMI_HOME = os.path.join(self.td.name, "kimi-home")
+        self.ear.AGY_HOME = os.path.join(self.td.name, "agy-home")
+        sdir = os.path.join(self.ear.KIMI_HOME, "sessions", "wd_x", "ks-1")
+        os.makedirs(sdir)
+        with open(os.path.join(self.ear.KIMI_HOME, "workspaces.json"), "w") as f:
+            json.dump({"workspaces": {"wd_x": {"root": self.td.name}}}, f)
+        LINE = {"id": "r1", "from": "gamma", "priority": "wake", "body": "hi", "ref": "msg-x"}
+        self.assertIs(self.ear.recipe_live({"harness": "kimi", "session_id": "ks-1"}), False)
+        self.assertIs(self.ear.recipe_live({"harness": "agy", "conversation": "ac-1"}), False)
+        self.assertIsNone(self.ear.recipe_live({"harness": "agy"}))
+        ok, info, _ = self.ear.resume_sleeper("zeta", {"harness": "kimi", "session_id": "ks-1"}, LINE, True)
+        self.assertTrue(ok, info)
+        ok, info, _ = self.ear.resume_sleeper("eta", {"harness": "agy", "conversation": "ac-1"}, LINE, True)
+        self.assertTrue(ok, info)
+        ok, info, _ = self.ear.resume_sleeper("zeta", {"harness": "kimi", "session_id": "nope"}, LINE, True)
+        self.assertFalse(ok)
+        self.assertIn("no kimi session", info)
+        import time as _t
+        for _ in range(50):
+            if os.path.exists(kcalls) and os.path.exists(acalls):
+                break
+            _t.sleep(0.05)
+        self.assertTrue(open(kcalls).read().startswith("-S ks-1 -p "))
+        a = open(acalls).read()
+        self.assertTrue(a.startswith("-p ") and "--conversation ac-1" in a, a)
+
 
 if __name__ == "__main__":
     unittest.main()

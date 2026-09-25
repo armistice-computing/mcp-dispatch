@@ -36,11 +36,14 @@ ask(frm, question, default, minutes) rides the same bus with a reply field;
 her answer lands in answers/<id>.json, or the default applies at the deadline.
 
 Registry fields (registry/<agent>.json, the agent's own word):
-  harness      "claude" | "codex"
-  session_id   Claude session id      thread   Codex thread id
+  harness      "claude" | "codex" | "kimi" | "agy"
+  session_id   Claude or Kimi session id
+  thread       Codex thread id        conversation   agy (Antigravity) conversation id
   sleeper      true → a wake may RESUME the session when no live process holds
-               it (claude -p --resume / codex exec resume); spends the
-               subscription, so opt-in only
+               it (claude -p --resume / codex exec resume / kimi -S -p /
+               agy -p --conversation); spends the subscription, so opt-in only.
+               Kimi and agy have no way to inject into a LIVE session: while
+               one runs, the ring rides its UserPromptSubmit/PreInvocation hook
   door_seconds N → the Stop hook holds the session at the edge of idle for N s
                listening for rings (ring-door.py); 0/absent = no door
 
@@ -124,6 +127,12 @@ SLEEPERS = os.path.join(ROOT, "sleepers")
 CLAUDE_SESSIONS = os.environ.get("EAR_CLAUDE_SESSIONS") or os.path.join(HOME, ".claude", "sessions")
 CLAUDE_PROJECTS = os.environ.get("EAR_CLAUDE_PROJECTS") or os.path.join(HOME, ".claude", "projects")
 CLAUDE_BIN = os.environ.get("EAR_CLAUDE_BIN") or os.path.join(HOME, ".local", "bin", "claude")
+# Kimi Code (Zeta) and Antigravity (Eta), joined 2026-09-25. Absolute paths:
+# launchd's PATH has neither.
+KIMI_BIN = os.environ.get("EAR_KIMI_BIN") or os.path.join(HOME, ".kimi-code", "bin", "kimi")
+KIMI_HOME = os.path.join(HOME, ".kimi-code")
+AGY_BIN = os.environ.get("EAR_AGY_BIN") or os.path.join(HOME, ".local", "bin", "agy")
+AGY_HOME = os.path.join(HOME, ".gemini", "antigravity-cli")
 DELIVERED_KEEP = 500
 POLL_S = 0.5
 HUMAN = "ESCHATON"  # the one voice a ring must never pass for
@@ -764,6 +773,59 @@ def codex_thread_live(thread):
         return True  # unknown → assume live; never double-write a transcript
 
 
+def _held_open(path):
+    """Some process has `path` open (lsof). Unknown → True: never double-write."""
+    try:
+        out = subprocess.run(["/usr/sbin/lsof", "-t", path], capture_output=True, text=True, timeout=10)
+        return bool(out.stdout.strip())
+    except Exception:
+        return True
+
+
+def kimi_session_dir(session_id):
+    """~/.kimi-code/sessions/<workDirKey>/<session_id>, and its workspace root."""
+    import glob
+    for d in glob.glob(os.path.join(KIMI_HOME, "sessions", "*", session_id)):
+        key = os.path.basename(os.path.dirname(d))
+        root = None
+        try:
+            with open(os.path.join(KIMI_HOME, "workspaces.json")) as f:
+                root = (json.load(f).get("workspaces", {}).get(key) or {}).get("root")
+        except Exception:
+            pass
+        return d, root
+    return None, None
+
+
+def kimi_session_live(session_id):
+    """A running kimi process has the session's wire.jsonl open."""
+    d, _root = kimi_session_dir(session_id)
+    if not d:
+        return False
+    wire = os.path.join(d, "agents", "main", "wire.jsonl")
+    return _held_open(wire) if os.path.exists(wire) else False
+
+
+def agy_conversation_live(conversation):
+    """A running agy process holds presence/<id>.lock (the file outlives the process)."""
+    lock = os.path.join(AGY_HOME, "presence", f"{conversation}.lock")
+    return _held_open(lock) if os.path.exists(lock) else False
+
+
+def recipe_live(r):
+    """Is the session this recipe names held by a live process? None → no session in the recipe."""
+    h = (r or {}).get("harness")
+    if h == "claude" and r.get("session_id"):
+        return claude_session_live(r["session_id"])
+    if h == "codex" and r.get("thread"):
+        return codex_thread_live(r["thread"])
+    if h == "kimi" and r.get("session_id"):
+        return kimi_session_live(r["session_id"])
+    if h == "agy" and r.get("conversation"):
+        return agy_conversation_live(r["conversation"])
+    return None
+
+
 def _spawn_detached(cmd, cwd, logpath, agent=None):
     """Start a resumed session detached. The agent's name rides in the
     environment so its dispatch server claims that identity explicitly:
@@ -822,7 +884,7 @@ def resume_sleeper(agent, rec, line, verified):
     ensure_dirs()
     logpath = os.path.join(SLEEPERS, f"{agent}-{int(time.time())}.log")
     text = notice(line, verified)
-    if agent_name_held_live(agent, except_session=rec.get("session_id") or rec.get("thread")):
+    if agent_name_held_live(agent, except_session=rec.get("session_id") or rec.get("thread") or rec.get("conversation")):
         return False, f"{agent}'s name is held by a live session; not resuming under it", None
     if rec.get("harness") == "claude" and rec.get("session_id"):
         sid = rec["session_id"]
@@ -844,6 +906,21 @@ def resume_sleeper(agent, rec, line, verified):
         # flags go before the subcommand (Beta, 9/8); the trust check would otherwise refuse a bare cwd
         pid = _spawn_detached([CODEX_BIN, "exec", "--skip-git-repo-check", "resume", rec["thread"], text], HOME, logpath, agent)
         return True, f"codex exec resume {rec['thread'][:8]} (pid {pid}, log {os.path.basename(logpath)})", pid
+    if rec.get("harness") == "kimi" and rec.get("session_id"):
+        sid = rec["session_id"]
+        if kimi_session_live(sid):
+            return False, "kimi session is live; the hook delivers instead", None
+        d, root = kimi_session_dir(sid)
+        if not d:
+            return False, f"no kimi session {sid}", None
+        pid = _spawn_detached([KIMI_BIN, "-S", sid, "-p", text], root or HOME, logpath, agent)
+        return True, f"kimi -S {sid[:8]} -p (pid {pid}, log {os.path.basename(logpath)})", pid
+    if rec.get("harness") == "agy" and rec.get("conversation"):
+        cid = rec["conversation"]
+        if agy_conversation_live(cid):
+            return False, "agy conversation is live; the hook delivers instead", None
+        pid = _spawn_detached([AGY_BIN, "-p", text, "--conversation", cid], rec.get("cwd") or HOME, logpath, agent)
+        return True, f"agy -p --conversation {cid[:8]} (pid {pid}, log {os.path.basename(logpath)})", pid
     return False, "no resumable recipe", None
 
 
@@ -913,9 +990,7 @@ def one_pass(now=None):
                             ok, info = deliver_claude_socket(r, line, verified)
                             rec["via"] = "claude-inbox" if ok else None
                             log(f"{'woke' if ok else 'FAILED to wake'} {agent} via claude inbox ({r.get('source', 'registry')}): {info}")
-                        elif r and r.get("sleeper") and (
-                                (r.get("harness") == "claude" and r.get("session_id") and not claude_session_live(r["session_id"]))
-                                or (r.get("harness") == "codex" and r.get("thread") and not codex_thread_live(r["thread"]))):
+                        elif r and r.get("sleeper") and recipe_live(r) is False:
                             resuming = st.setdefault("resuming", {})
                             if resume_in_progress(resuming.get(agent), now):
                                 rec["via"] = None
@@ -931,6 +1006,8 @@ def one_pass(now=None):
                             rec["via"] = "codex-queue" if ok else None
                             rec["queue_id"] = codex_queue_id(info) if ok else None
                             log(f"{'queued for' if ok else 'FAILED to queue for'} {agent} via codex queue ({r.get('source', 'registry')}): {info}")
+                        elif r and r.get("harness") in ("kimi", "agy") and recipe_live(r):
+                            log(f"{agent} is live in {r['harness']}, which takes no injected input; the hook delivers at its next prompt")
                         else:
                             log(f"no wake adapter for {agent} ({r}); the hook delivers at its next boundary")
                 st["delivered"][rid] = rec
