@@ -831,8 +831,13 @@ def resume_sleeper(agent, rec, line, verified):
         transcript = claude_transcript(sid)
         if not transcript:
             return False, f"no transcript for {sid}", None
-        pid = _spawn_detached([CLAUDE_BIN, "-p", "--resume", sid, text], last_cwd(transcript), logpath, agent)
-        return True, f"claude -p --resume {sid[:8]} (pid {pid}, log {os.path.basename(logpath)})", pid
+        # A resumed session keeps the model it was born on unless told otherwise.
+        # Registry "model" pins it (2026-09-24: beta-watch was born on Fable, and
+        # every wake died at the Fable usage limit until it was pinned to Opus).
+        model = rec.get("model")
+        cmd = [CLAUDE_BIN, "-p"] + (["--model", str(model)] if model else []) + ["--resume", sid, text]
+        pid = _spawn_detached(cmd, last_cwd(transcript), logpath, agent)
+        return True, f"claude -p{' --model ' + str(model) if model else ''} --resume {sid[:8]} (pid {pid}, log {os.path.basename(logpath)})", pid
     if rec.get("harness") == "codex" and rec.get("thread"):
         if codex_thread_live(rec["thread"]):
             return False, "codex thread is live; the queue delivers instead", None

@@ -259,6 +259,23 @@ class EarTests(unittest.TestCase):
         self.assertIn("| agent=beta", calls, "the resumed session claims its own dispatch identity")
         self.assertEqual(self.ear.load_state()["delivered"][line["id"]]["via"], "resume")
 
+    def test_sleeper_resume_pins_the_registry_model(self):
+        # beta-watch, 2026-09-24: born on a model whose usage ran out, every wake died
+        stub = os.path.join(self.td.name, "claude")
+        with open(stub, "w") as f:
+            f.write("#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + os.path.join(self.td.name, "claude-calls") + "\n")
+        os.chmod(stub, 0o755); self.ear.CLAUDE_BIN = stub
+        self._fake_claude("s-pinned", live_pid=None)
+        self.register("beta", harness="claude", session_id="s-pinned", sleeper=True, model="claude-opus-5-5")
+        self.ear.one_pass()  # the first pass primes: what is already on the bus is history
+        self.ear.ring("beta", "gamma", "wake up", "wake"); self.ear.one_pass()
+        import time as _t
+        for _ in range(20):
+            if os.path.exists(os.path.join(self.td.name, "claude-calls")): break
+            _t.sleep(0.1)
+        calls = open(os.path.join(self.td.name, "claude-calls")).read()
+        self.assertIn("-p --model claude-opus-5-5 --resume s-pinned ", calls)
+
     def test_door_holds_and_delivers_a_ring_then_shares_the_offset(self):
         import threading, time as _t
         self.register("gamma", harness="claude", session_id="s-door", door_seconds=3)
