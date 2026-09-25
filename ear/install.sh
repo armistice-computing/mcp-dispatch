@@ -10,7 +10,7 @@
 #   ai.sophia.discord      the Discord door (her second channel; needs the bot
 #                          token in the login keychain and ~/.sophia/discord/config.json;
 #                          without them it logs once a minute and waits)
-#   ai.sophia.beta-watch   the secretary's clock: rings beta-watch (wake) on the
+#   ai.sophia.beta-watch   the secretary's clock: rings beta (wake; the watch voice folded back in 2026-09-25) on the
 #                          hour 09:00–21:00 and at 21:30; the Ear resumes the sleeper
 # Re-run after pulling changes. State in ~/.sophia/ear is never touched.
 set -euo pipefail
