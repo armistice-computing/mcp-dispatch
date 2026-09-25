@@ -19,6 +19,7 @@ class DoorTests(unittest.TestCase):
         os.environ["EAR_ROOT"] = os.path.join(self.td.name, "ear")
         os.environ["EAR_ESCALATION_DIR"] = os.path.join(self.td.name, "escalation")
         os.environ["EAR_DISCORD_DIR"] = os.path.join(self.td.name, "discord")
+        os.environ["EAR_DISPATCH_PRESENCE"] = os.path.join(self.td.name, "presence")  # never the real house
         sys.path.insert(0, HERE)
         import ear
         import discord_door
@@ -31,7 +32,7 @@ class DoorTests(unittest.TestCase):
 
     def tearDown(self):
         self.td.cleanup()
-        for k in ("EAR_ROOT", "EAR_ESCALATION_DIR", "EAR_DISCORD_DIR"):
+        for k in ("EAR_ROOT", "EAR_ESCALATION_DIR", "EAR_DISCORD_DIR", "EAR_DISPATCH_PRESENCE"):
             os.environ.pop(k, None)
 
     def grant(self, cfg):
@@ -404,6 +405,84 @@ class DoorTests(unittest.TestCase):
         out = self.go(door.inbound("881729836371046492", "", message_id=96, attachments=[liar]))
         self.assertIn("skipped", out["attachments"][0])
         self.assertEqual(os.listdir(os.path.join(self.door_mod.ATTACHMENTS, "96")), [])
+
+    # ---- addressing (her ask, 2026-09-25) ---------------------------------
+    OWNER = "881729836371046492"
+
+    def house(self, default_to=("beta-watch",), senders=("beta", "beta-watch", "gamma")):
+        cfgpath = os.path.join(self.td.name, "dispatch.toml")
+        with open(cfgpath, "w") as f:
+            f.write('agents = ["alpha", "beta", "gamma", "delta", "epsilon", "beta-watch"]  # a comment\n')
+        self.door_mod.DISPATCH_CONFIG = cfgpath
+        cfg = {"user_id": self.OWNER, "senders": list(senders), "wake": ["beta", "beta-watch"],
+               "default_to": list(default_to), "aliases": {"beta2": "beta-watch"}}
+        self.grant(cfg)
+        return self.door(cfg=cfg)
+
+    def rung(self, agent):
+        return [line.get("body", "") for _pos, line, _v in self.ear.read_rings(agent)]
+
+    def test_an_unaddressed_message_wakes_only_the_default_voice(self):
+        door = self.house()
+        out = self.go(door.inbound(self.OWNER, "gm, remind me at 3", message_id=100))
+        self.assertEqual(out["to"], ["beta-watch"])
+        self.assertTrue(self.rung("beta-watch"))
+        self.assertEqual(self.rung("beta"), [], "the terminal voice is not woken for the phone's mail")
+        self.assertEqual(self.ear.read_inbox()[-1]["to"], ["beta-watch"])
+
+    def test_at_at_name_routes_to_exactly_those_agents_and_aliases_work(self):
+        door = self.house()
+        out = self.go(door.inbound(self.OWNER, "@@gamma is the ear ok? @@beta2 fyi", message_id=101))
+        self.assertEqual(out["to"], ["gamma", "beta-watch"])
+        self.assertTrue(any("is the ear ok? fyi" in b for b in self.rung("gamma")), self.rung("gamma"))
+        self.assertEqual(self.rung("beta"), [])
+        self.assertEqual(self.rung("alpha"), [])
+        rec = self.ear.read_inbox()[-1]
+        self.assertEqual(rec["text"], "@@gamma is the ear ok? @@beta2 fyi", "her words are recorded as written")
+
+    def test_at_at_all_reaches_the_whole_roster(self):
+        door = self.house()
+        out = self.go(door.inbound(self.OWNER, "@@all dinner's ready", message_id=102))
+        self.assertEqual(out["to"], ["alpha", "beta", "gamma", "delta", "epsilon", "beta-watch"])
+        for a in out["to"]:
+            self.assertTrue(self.rung(a), a)
+
+    def test_at_at_who_answers_with_the_roster_and_rings_nobody(self):
+        door = self.house()
+        self.register_presence("gamma", os.getpid())
+        out = self.go(door.inbound(self.OWNER, "@@who", message_id=103))
+        self.assertEqual(out["to"], [])
+        reply = self.sent[-1]
+        self.assertIn("**gamma**: online", reply)
+        self.assertIn("**beta-watch**", reply)
+        self.assertIn("default", reply)
+        self.assertIn("@@beta2 → beta-watch", reply)
+        for a in ("alpha", "beta", "gamma", "beta-watch"):
+            self.assertEqual(self.rung(a), [], a)
+        self.assertEqual(self.ear.read_inbox()[-1]["command"], "who", "recorded, so a reconnect backfill won't answer it twice")
+
+    def test_an_unknown_name_is_flagged_and_falls_back_to_the_default(self):
+        door = self.house()
+        out = self.go(door.inbound(self.OWNER, "@@zeta hello", message_id=104))
+        self.assertEqual(out["to"], ["beta-watch"])
+        self.assertTrue(any("no agent named @@zeta" in s for s in self.sent), self.sent)
+
+    def test_a_reply_to_an_agents_dm_goes_back_to_that_agent(self):
+        door = self.house()
+        self.go(door.one_pass())
+        self.ear.dm("gamma", "the ear is fixed")
+        self.go(door.one_pass())
+        gamma_msg = 9_000_000 + len(self.sent)  # the fake sender's id for the last message it carried
+        self.assertEqual(self.door_mod.load_state()["sent_from"][str(gamma_msg)], "gamma")
+        out = self.go(door.inbound(self.OWNER, "thank you!!", message_id=105, reply_to=gamma_msg))
+        self.assertEqual(out["to"], ["gamma"])
+        self.assertEqual(self.rung("beta-watch"), [])
+
+    def register_presence(self, agent, pid):
+        self.assertTrue(self.ear.DISPATCH_PRESENCE.startswith(self.td.name), "tests must not write real presence")
+        os.makedirs(self.ear.DISPATCH_PRESENCE, exist_ok=True)
+        with open(os.path.join(self.ear.DISPATCH_PRESENCE, f"{agent}.json"), "w") as f:
+            json.dump({"agent_id": agent, "pid": pid}, f)
 
     def test_ask_channel_routes_to_the_phone_the_mac_or_both(self):
         door = self.door()

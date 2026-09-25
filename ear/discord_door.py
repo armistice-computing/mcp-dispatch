@@ -13,14 +13,24 @@ her, and reads what she DMs back. Three kinds of message reach her, no more:
   alarm   teed off the escalation bus; the notification still fires on its own.
 
 What she sends back is appended to inbox.jsonl (the record), answers the open
-ask if there is one, and rings the agents named in her config with a `wake`
-so a sleeping secretary hears her within a second. Anything not from her
+ask if there is one, and rings only the agents it is FOR with a `wake`
+(her ask, 2026-09-25: every message was waking both of Beta's voices and
+spending usage on the one it wasn't for). Addressing, in order:
+  a reply that answers an open ask     -> the asker
+  @@name anywhere in the message       -> those agents (@@all = everyone;
+                                          aliases like @@beta2 in config)
+  a Discord reply to an agent's DM      -> that agent
+  otherwise                             -> config "default_to" (else "wake")
+@@who alone asks the door for the roster: who is online, asleep but
+wakeable, or offline, and who may message her. Anything not from her
 Discord user id is dropped on the floor and logged. The door holds the bot
 token (macOS keychain, never a file); no agent session ever sees it.
 
 Runtime state under ~/.sophia/discord/:
   config.json      HER grant: {"user_id": <her Discord id>, "senders": [agents
-                   allowed to dm], "wake": [agents rung when she replies]}
+                   allowed to dm], "default_to": [agents an unaddressed
+                   message rings] (legacy key "wake"), "aliases": {"beta2":
+                   "beta"}}
   outbox/          signed dm records written by ear.dm(); moved to delivered/
   delivered/       every record the door carried, for the log
   inbox.jsonl      one line per message she sent, newest last
@@ -37,6 +47,7 @@ import asyncio
 import glob
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -66,6 +77,74 @@ BACKFILL_LIMIT = 50
 ASK_BIND_WINDOW_S = 600.0  # an unreplied-to DM answers an ask only this soon after it, with nothing said between
 CHUNK = 2000  # Discord's hard limit per message
 SEEN_KEEP = 2000
+SENT_FROM_KEEP = 500  # which agent sent which of the door's DMs, so her reply finds its way back
+ADDRESS_RE = re.compile(r"@@([A-Za-z0-9_-]+)")
+DEFAULT_ALIASES = {}  # house nicknames live in config "aliases" (e.g. {"beta2": "beta"})
+DISPATCH_CONFIG = os.environ.get("EAR_DISPATCH_CONFIG") or os.path.expanduser("~/.config/mcp-dispatch/config.toml")
+
+
+def roster():
+    """The house's agents: dispatch's configured roster (read without tomllib;
+    the door's venv is Python 3.10), else whoever has a registry or presence file."""
+    names = []
+    try:
+        with open(DISPATCH_CONFIG) as f:
+            m = re.search(r"^\s*agents\s*=\s*\[(.*?)\]", f.read(), re.M | re.S)
+        if m:
+            names = re.findall(r"[\"']([^\"']+)[\"']", m.group(1))
+    except OSError:
+        pass
+    if not names:
+        for d in (ear.REGISTRY, ear.DISPATCH_PRESENCE):
+            names += [os.path.splitext(n)[0] for n in sorted(os.listdir(d))] if os.path.isdir(d) else []
+    out = []
+    for n in names:
+        n = n.strip().lower()
+        if n and n not in out:
+            out.append(n)
+    return out
+
+
+def parse_address(text, known, aliases):
+    """@@tokens in her message -> (recipients, unknown names, asked for who, text without tokens)."""
+    to, unknown, who = [], [], False
+    for tok in ADDRESS_RE.findall(text or ""):
+        name = aliases.get(tok.lower(), tok.lower())
+        if name == "who":
+            who = True
+        elif name == "all":
+            to += known
+        elif name in known:
+            to.append(name)
+        else:
+            unknown.append(tok)
+    stripped = " ".join(ADDRESS_RE.sub(" ", text or "").split())
+    return list(dict.fromkeys(to)), unknown, who, stripped
+
+
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def agent_status(agent):
+    """How reachable one agent is right now, in her words, not ours."""
+    pr = ear.presence(agent) or {}
+    if pr.get("pid") and _alive(pr["pid"]):
+        return "online"
+    try:
+        with open(os.path.join(ear.REGISTRY, f"{agent}.json")) as f:
+            reg = json.load(f)
+    except Exception:
+        reg = {}
+    if reg.get("harness") == "codex" and reg.get("thread"):
+        return "asleep (a message wakes it)"
+    if reg.get("sleeper"):
+        return "asleep (a message wakes it" + (f", on {reg['model']}" if reg.get("model") else "") + ")"
+    return "offline (the message waits for its next session)"
 # What she may hand the house through the door (her ask, 2026-09-22): images
 # and PDFs, from her only, bounded. SVG is left out on purpose: it is a script
 # container wearing an image's name.
@@ -226,10 +305,15 @@ class Door:
                 shutil.move(path, os.path.join(DELIVERED, os.path.basename(path)))
                 continue
             try:
-                await self.send(self.render(rec, True))
+                sent_id = await self.send(self.render(rec, True))
             except Exception as e:
                 log(f"FAILED dm {rec.get('id', '?')}: {e!r} (left in outbox)")
                 return carried
+            if sent_id is not None:
+                sf = self.state.setdefault("sent_from", {})
+                sf[str(sent_id)] = rec.get("from")
+                for k in list(sf)[:-SENT_FROM_KEEP]:
+                    sf.pop(k, None)
             shutil.move(path, os.path.join(DELIVERED, os.path.basename(path)))
             log(f"carried dm {rec['id']} from {rec.get('from', '?')} ({len(rec.get('body', ''))} chars)")
             carried += 1
@@ -388,6 +472,34 @@ class Door:
             pass
         return last
 
+    # ---- addressing ----------------------------------------------------
+    def aliases(self):
+        al = dict(DEFAULT_ALIASES)
+        al.update({str(k).lower(): str(v).lower() for k, v in (self.cfg.get("aliases") or {}).items()})
+        return al
+
+    def default_to(self):
+        return [str(a).lower() for a in (self.cfg.get("default_to") or self.cfg.get("wake") or [])]
+
+    def who_text(self):
+        known = roster()
+        senders = [str(s).lower() for s in (self.cfg.get("senders") or [])]
+        default = self.default_to()
+        lines = ["**who's in the house**"]
+        for a in known:
+            tags = []
+            if a in default:
+                tags.append("default")
+            if a in senders:
+                tags.append("can message you")
+            lines.append(f"• **{a}**: {agent_status(a)}" + (f"  _({', '.join(tags)})_" if tags else ""))
+        al = {k: v for k, v in self.aliases().items() if v in known}
+        if al:
+            lines.append("aliases: " + ", ".join(f"@@{k} → {v}" for k, v in sorted(al.items())))
+        lines.append("_@@name to address someone, @@all for everyone, or reply to an agent's DM to answer them. "
+                     "No address goes to " + (", ".join(default) or "nobody") + "._")
+        return "\n".join(lines)
+
     # ---- attachments ---------------------------------------------------
     async def save_attachments(self, attachments, message_id):
         """Save the images and PDFs on one of her messages under
@@ -453,6 +565,20 @@ class Door:
         ts = round(float(sent_at) if sent_at is not None else self.now(), 3)
         rec = {"id": f"discord:{message_id}" if message_id is not None else f"discord:{int(self.now() * 1000)}",
                "ts": ts, "from": "eschaton", "text": text[:4000], "answered": None}
+        known = roster()
+        named, unknown, wants_who, stripped = parse_address(text, known, self.aliases())
+        if wants_who and not stripped and not named and not attachments:
+            # a question to the door itself: answer it, record it for the backfill's
+            # sake, ring nobody
+            rec["to"], rec["command"] = [], "who"
+            os.makedirs(DISCORD, exist_ok=True)
+            with open(INBOX, "a") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            try:
+                await self.send(self.who_text())
+            except Exception as e:
+                log(f"who reply failed: {e!r}")
+            return {"accepted": True, "answered": None, "rung": [], "id": rec["id"], "attachments": [], "to": []}
         if attachments:
             # an attachment problem must never cost her the message itself
             try:
@@ -473,17 +599,36 @@ class Door:
             rec["answered"] = rid
             self.state["asks"].pop(rid, None)
             log(f"ask {rid} answered on Discord")
+        # who it is FOR, in order: the asker it answered, whoever she @@named,
+        # the agent whose DM she replied to, else the default
+        if rec["answered"]:
+            to = [str(ask[1].get("from") or "").lower()] + named
+        elif named:
+            to = named
+        elif reply_to is not None and str(reply_to) in self.state.get("sent_from", {}):
+            to = [str(self.state["sent_from"][str(reply_to)]).lower()]
+        else:
+            to = self.default_to()
+        rec["to"] = [a for a in dict.fromkeys(to) if a]
+        if unknown:
+            rec["unknown"] = unknown
         os.makedirs(DISCORD, exist_ok=True)
         with open(INBOX, "a") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        rung = []
-        for agent in self.cfg.get("wake") or []:
+        if unknown:
             try:
-                said = text
+                await self.send("⚠ no agent named " + ", ".join("@@" + u for u in unknown) +
+                                "; this went to " + (", ".join(rec["to"]) or "nobody") + ". @@who lists everyone.")
+            except Exception:
+                pass
+        rung = []
+        for agent in rec["to"]:
+            try:
+                said = stripped if (named or unknown or wants_who) else text
                 if rec.get("attachments"):
                     names = ", ".join(a["name"] for a in rec["attachments"] if a.get("path"))
                     note = f"[{len([a for a in rec['attachments'] if a.get('path')])} attachment(s){': ' + names if names else ''}]"
-                    said = (text + " " + note).strip()
+                    said = (said + " " + note).strip()
                 body = ear.preview(("answered " + rec["answered"] + ": " if rec["answered"] else "Eschaton on Discord: ") + said)
                 ear.ring(agent, "discord", body, "wake", ref=rec["id"])
                 rung.append(agent)
@@ -495,7 +640,7 @@ class Door:
             except Exception:
                 pass
         return {"accepted": True, "answered": rec["answered"], "rung": rung, "id": rec["id"],
-                "attachments": rec.get("attachments", [])}
+                "attachments": rec.get("attachments", []), "to": rec["to"]}
 
     async def one_pass(self):
         n = await self.drain_outbox()
