@@ -22,7 +22,7 @@ AGENTS="$HOME/Library/LaunchAgents"
 UID_="$(id -u)"
 
 mkdir -p "$BIN" "$AGENTS"
-for f in ear.py escalation.py ring-deliver.py ring-door.py ring_deliver_scope.py discord_door.py beta-watch-clock.sh; do
+for f in ear.py escalation.py ring-deliver.py ring-door.py ring_deliver_scope.py discord_door.py beta-watch-clock.sh agy-house-hook.py; do
   install -m 0755 "$HERE/$f" "$BIN/$f"
 done
 
