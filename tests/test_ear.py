@@ -400,15 +400,15 @@ class EarTests(unittest.TestCase):
         self.ear.AGY_BIN = os.path.join(self.td.name, "agy")
         self.ear.KIMI_HOME = os.path.join(self.td.name, "kimi-home")
         self.ear.AGY_HOME = os.path.join(self.td.name, "agy-home")
-        sdir = os.path.join(self.ear.KIMI_HOME, "sessions", "wd_x", "ks-1")
+        sdir = os.path.join(self.ear.KIMI_HOME, "sessions", "wd_x", "session_ks-1")
         os.makedirs(sdir)
         with open(os.path.join(self.ear.KIMI_HOME, "workspaces.json"), "w") as f:
             json.dump({"workspaces": {"wd_x": {"root": self.td.name}}}, f)
         LINE = {"id": "r1", "from": "gamma", "priority": "wake", "body": "hi", "ref": "msg-x"}
-        self.assertIs(self.ear.recipe_live({"harness": "kimi", "session_id": "ks-1"}), False)
+        self.assertIs(self.ear.recipe_live({"harness": "kimi", "session_id": "session_ks-1"}), False)
         self.assertIs(self.ear.recipe_live({"harness": "agy", "conversation": "ac-1"}), False)
         self.assertIsNone(self.ear.recipe_live({"harness": "agy"}))
-        ok, info, _ = self.ear.resume_sleeper("zeta", {"harness": "kimi", "session_id": "ks-1"}, LINE, True)
+        ok, info, _ = self.ear.resume_sleeper("zeta", {"harness": "kimi", "session_id": "session_ks-1"}, LINE, True)
         self.assertTrue(ok, info)
         ok, info, _ = self.ear.resume_sleeper("eta", {"harness": "agy", "conversation": "ac-1"}, LINE, True)
         self.assertTrue(ok, info)
@@ -420,7 +420,7 @@ class EarTests(unittest.TestCase):
             if os.path.exists(kcalls) and os.path.exists(acalls):
                 break
             _t.sleep(0.05)
-        self.assertTrue(open(kcalls).read().startswith("-S ks-1 -p "))
+        self.assertTrue(open(kcalls).read().startswith("-S session_ks-1 -p "))
         a = open(acalls).read()
         self.assertTrue(a.startswith("-p ") and "--conversation ac-1" in a, a)
 

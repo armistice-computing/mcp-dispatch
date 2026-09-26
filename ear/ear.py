@@ -785,7 +785,8 @@ def _held_open(path):
 def kimi_session_dir(session_id):
     """~/.kimi-code/sessions/<workDirKey>/<session_id>, and its workspace root."""
     import glob
-    for d in glob.glob(os.path.join(KIMI_HOME, "sessions", "*", session_id)):
+    sid = session_id if session_id.startswith("session_") else f"session_{session_id}"  # Kimi's ids carry the prefix
+    for d in glob.glob(os.path.join(KIMI_HOME, "sessions", "*", sid)):
         key = os.path.basename(os.path.dirname(d))
         root = None
         try:
@@ -797,13 +798,39 @@ def kimi_session_dir(session_id):
     return None, None
 
 
+def _kimi_process_cwds():
+    """Working directories of running Kimi Code processes. Unknown → None."""
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return None
+    cwds = set()
+    for line in ps.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not os.path.basename(parts[1].strip()).startswith("kimi"):
+            continue
+        try:
+            out = subprocess.run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", parts[0], "-Fn"],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except Exception:
+            return None
+        cwds.update(l[1:] for l in out.splitlines() if l.startswith("n"))
+    return cwds
+
+
 def kimi_session_live(session_id):
-    """A running kimi process has the session's wire.jsonl open."""
-    d, _root = kimi_session_dir(session_id)
+    """Is a Kimi process running this session? Kimi holds no session file open
+    between writes (measured 9/25), and its process names no session, so the
+    test is conservative: any running kimi in the session's workspace counts.
+    A false "live" only defers the ring to the hook; a false "not live" would let
+    a resume write into a running session, so unknown → live."""
+    d, root = kimi_session_dir(session_id)
     if not d:
         return False
-    wire = os.path.join(d, "agents", "main", "wire.jsonl")
-    return _held_open(wire) if os.path.exists(wire) else False
+    cwds = _kimi_process_cwds()
+    if cwds is None:
+        return True
+    return (root or "") in cwds
 
 
 def agy_conversation_live(conversation):
