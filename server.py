@@ -70,7 +70,7 @@ _DEFAULT_CONFIG = {
 }
 
 
-def _load_config() -> dict:
+def _load_config(quiet: bool = False) -> dict:
     """Load configuration from TOML file with env var overrides.
 
     Resolution order (highest priority first):
@@ -96,11 +96,13 @@ def _load_config() -> dict:
             for key in _DEFAULT_CONFIG:
                 if key in file_config:
                     config[key] = file_config[key]
-            print(f"[dispatch] Config loaded: {config_path}", file=sys.stderr)
+            if not quiet:
+                print(f"[dispatch] Config loaded: {config_path}", file=sys.stderr)
         except Exception as e:
             print(f"[dispatch] Config error ({config_path}): {e}", file=sys.stderr)
     else:
-        print(f"[dispatch] No config file found, using defaults", file=sys.stderr)
+        if not quiet:
+            print(f"[dispatch] No config file found, using defaults", file=sys.stderr)
 
     # Env var overrides
     if os.environ.get("MCP_DISPATCH_DIR"):
@@ -133,6 +135,28 @@ def _pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def _refresh_roster() -> bool:
+    """Re-read the roster from the config file. Returns True if it changed.
+
+    A long-lived server loads the roster once at startup, so a session
+    started before an agent joined could not reach it. Callers refresh when
+    a name is missing (and before a broadcast) instead of on every call.
+    Only a non-empty roster replaces a non-empty one: a broken or emptied
+    config never wipes the roster, and dynamic mode never changes.
+    """
+    if DYNAMIC_MODE:
+        return False
+    fresh = [str(a).strip().lower() for a in (_load_config(quiet=True).get("agents") or [])]
+    fresh = [a for a in fresh if a]
+    if not fresh or fresh == AGENT_IDS:
+        return False
+    AGENT_IDS[:] = fresh
+    for aid in AGENT_IDS:
+        (DISPATCH_DIR / aid).mkdir(exist_ok=True)
+    print(f"[dispatch] Roster refreshed: {', '.join(AGENT_IDS)}", file=sys.stderr)
+    return True
 
 
 def _setup_dirs() -> None:
@@ -258,7 +282,9 @@ def _claim_id() -> str:
     )
 
     if explicit:
-        if AGENT_IDS and explicit not in AGENT_IDS:
+        if AGENT_IDS and explicit not in AGENT_IDS and not (
+            _refresh_roster() and explicit in AGENT_IDS
+        ):
             raise ValueError(
                 f"Agent ID '{explicit}' is not in the configured roster. "
                 f"Valid IDs: {', '.join(AGENT_IDS)}"
@@ -703,6 +729,8 @@ def _send(
 
     def _validate_target(target: str) -> None:
         if not DYNAMIC_MODE and target not in AGENT_IDS:
+            _refresh_roster()
+        if not DYNAMIC_MODE and target not in AGENT_IDS:
             valid = ", ".join(AGENT_IDS) + ", all"
             raise ValueError(f"Unknown agent '{target}'. Valid targets: {valid}")
         # In dynamic mode, create inbox on demand
@@ -710,6 +738,7 @@ def _send(
 
     if to == "all":
         # Broadcast: fan-out to all known agents (or all with inboxes in dynamic mode)
+        _refresh_roster()
         targets = [aid for aid in _discover_agents() if aid != from_id]
         for target in targets:
             _atomic_write(DISPATCH_DIR / target / f"{ts}-{from_id}.json", dict(msg))
