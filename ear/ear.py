@@ -631,6 +631,34 @@ def newest_codex_thread():
     return best[1] if best else None
 
 
+def parent_pid(pid):
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(int(pid))],
+                             capture_output=True, text=True, timeout=5)
+        return int(out.stdout.strip() or 0)
+    except Exception:
+        return 0
+
+
+def claude_session_of_ancestor(pid, depth=6):
+    """The current session id of the live Claude Code process that is an
+    ancestor of `pid` (dispatch's server runs under uv, under claude), else None."""
+    pid = parent_pid(pid) if pid else 0
+    for _ in range(depth):
+        if pid <= 1:
+            return None
+        try:
+            with open(os.path.join(CLAUDE_SESSIONS, f"{pid}.json")) as f:
+                meta = json.load(f)
+            os.kill(pid, 0)
+            if meta.get("sessionId"):
+                return meta["sessionId"]
+        except Exception:
+            pass
+        pid = parent_pid(pid)
+    return None
+
+
 def recipe(agent):
     """How to wake `agent` now. Registry first (the agent's own word), then what
     dispatch's presence file says, then the harness's own records."""
@@ -639,6 +667,15 @@ def recipe(agent):
         return r
     pr = presence(agent)
     if pr.get("session_id"):
+        if not claude_session_live(pr["session_id"]):
+            # The presence file names the session id that dispatch's server got
+            # at spawn. `claude -r` (the picker) spawns MCP servers under a fresh
+            # id and then switches to the session picked, so that id never goes
+            # live (measured 11/19: Gamma's presence c7ac2e9d, live b61d0578).
+            # The Claude process that owns the server knows its current id.
+            current = claude_session_of_ancestor(pr.get("pid"))
+            if current:
+                return {"harness": "claude", "session_id": current, "source": "dispatch-presence-parent"}
         return {"harness": "claude", "session_id": pr["session_id"], "source": "dispatch-presence"}
     if agent == "epsilon":
         t = newest_codex_thread()

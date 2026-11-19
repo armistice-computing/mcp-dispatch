@@ -126,6 +126,25 @@ class EarTests(unittest.TestCase):
         self.register("beta", harness="codex", thread="override")
         self.assertEqual(self.ear.recipe("beta")["thread"], "override")
 
+    def test_presence_follows_a_session_switched_after_spawn(self):
+        # `claude -r` spawns dispatch under a fresh session id, then switches to
+        # the session picked; the owning Claude process's record has the live id.
+        sessions = os.path.join(self.td.name, "sessions")
+        os.makedirs(sessions)
+        self.ear.CLAUDE_SESSIONS = sessions
+        with open(os.path.join(sessions, f"{os.getpid()}.json"), "w") as f:
+            json.dump({"pid": os.getpid(), "sessionId": "s-picked"}, f)
+        server = subprocess.Popen(["sleep", "30"])   # stands in for dispatch's server
+        self.addCleanup(server.kill)
+        with open(os.path.join(self.ear.DISPATCH_PRESENCE, "gamma.json"), "w") as f:
+            json.dump({"agent_id": "gamma", "pid": server.pid, "session_id": "s-at-spawn"}, f)
+        r = self.ear.recipe("gamma")
+        self.assertEqual((r["session_id"], r["source"]), ("s-picked", "dispatch-presence-parent"))
+        # A presence id that is live is used as before.
+        with open(os.path.join(self.ear.DISPATCH_PRESENCE, "gamma.json"), "w") as f:
+            json.dump({"agent_id": "gamma", "pid": server.pid, "session_id": "s-picked"}, f)
+        self.assertEqual(self.ear.recipe("gamma")["source"], "dispatch-presence")
+
     def test_hook_labels_every_ring_and_a_wake_is_also_a_knock(self):
         self.ear.one_pass()
         self.register("epsilon", harness="codex", thread="t-1")
