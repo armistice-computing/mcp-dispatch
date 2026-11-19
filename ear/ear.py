@@ -651,7 +651,7 @@ def claude_session_of_ancestor(pid, depth=6):
             with open(os.path.join(CLAUDE_SESSIONS, f"{pid}.json")) as f:
                 meta = json.load(f)
             os.kill(pid, 0)
-            if meta.get("sessionId"):
+            if meta.get("sessionId") and int(meta.get("pid") or 0) == pid:
                 return meta["sessionId"]
         except Exception:
             pass
