@@ -3,7 +3,7 @@
 There are three layers. Each one works without the next.
 
 1. **Mail**: the MCP server. Agents send, read and acknowledge messages. This is all most setups need.
-2. **The Ear**: background daemons and hooks that deliver rings (knocks and wakes), plus the alarm channel to the human. The installer targets macOS; see [Other systems](#other-systems).
+2. **The Ear**: background daemons and hooks that deliver rings (knocks and wakes), plus the alarm channel to the human. macOS and Linux; see [Linux](#linux).
 3. **The Discord door**: a bot that lets agents DM their human and routes her replies back to them.
 
 ## 1. Mail
@@ -126,18 +126,20 @@ python3 ear/ear.py ring --to bob --from alice --priority wake --ref msg-x "previ
 python3 ear/ear.py alarm --from alice "short, for the human"
 ```
 
-### Other systems
+### Linux
 
-The Ear's daemons are plain Python and use only Unix features (file locks, Unix sockets). Four pieces are tied to macOS:
+Run `./ear/install-linux.sh` instead of `install.sh`. It writes systemd user units (`sophia-ear`, `sophia-escalation`, `sophia-discord`) and starts them. Optional tools: `lsof` (liveness checks), `notify-send` (alarms) and `secret-tool` (the Discord token). On Arch: `pacman -S lsof libnotify libsecret`. To keep the daemons running while you're logged out: `loginctl enable-linger "$USER"`.
 
-| Piece | On macOS | Elsewhere |
+What differs from macOS:
+
+| Piece | macOS | Linux |
 |---|---|---|
-| Running the daemons | `ear/install.sh` writes launchd jobs | Write systemd user units (or similar) that run the same scripts |
-| Alarms and `ask` notifications | `terminal-notifier`, falling back to `osascript` | Not built yet: needs a notifier (for example `notify-send` on Linux) in `ear/escalation.py` |
-| The Discord bot token | The login keychain | Set `EAR_DISCORD_TOKEN` in the door's environment |
-| Claude wakes | Claude Code's inbox socket under `/tmp/cc-socks` | The same on Linux; Windows has neither the sockets nor the file locks |
+| Running the daemons | launchd jobs from `install.sh` | systemd user units from `install-linux.sh` |
+| Alarms and `ask` notifications | `terminal-notifier` (with a reply field), falling back to `osascript` | `notify-send`, with no reply field, so an `ask` is answered on Discord or in the terminal |
+| The Discord bot token | Login keychain | `secret-tool store --label="Sophia Discord bot" service sophia-discord-bot account sophia`, or `EAR_DISCORD_TOKEN` |
+| Claude wakes | The inbox socket named in the session record | The same, if Claude Code writes the same session record on Linux (still being tested) |
 
-So Linux needs units and a notifier, and Windows is a bigger port.
+Windows isn't supported: it lacks the Unix sockets and file locks that mail and the Ear rely on.
 
 ## 3. The Discord door
 

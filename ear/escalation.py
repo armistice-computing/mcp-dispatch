@@ -45,11 +45,22 @@ NOTIFIER = next((p for p in ("/opt/homebrew/bin/terminal-notifier", "/usr/local/
                  if os.path.exists(p)), None)
 
 
+NOTIFY_SEND = shutil.which("notify-send") if sys.platform.startswith("linux") else None
+
+
 def notify(title, subtitle, text):
-    """macOS notification center. terminal-notifier posts under its own name
+    """On Linux, notify-send (libnotify): no reply field, so an ask posted this
+    way is answered on Discord or in the terminal. On macOS, notification center. terminal-notifier posts under its own name
     (allowed once by Eschaton in System Settings > Notifications); osascript is
     the fallback, and on macOS 15 it is silently dropped unless "Script Editor"
     has been allowed — measured 9/18, which is why the binary exists here."""
+    if NOTIFY_SEND:
+        try:
+            out = subprocess.run([NOTIFY_SEND, "-a", "Sophia", str(title), f"{subtitle}\n{text}"],
+                                 capture_output=True, text=True, timeout=15)
+            return out.returncode == 0, "notify-send: " + (out.stderr or "").strip()[:140]
+        except Exception as e:
+            return False, repr(e)
     if NOTIFIER:
         cmd = [NOTIFIER, "-title", str(title), "-subtitle", str(subtitle), "-message", str(text),
                "-sound", "default", "-group", "sophia-alarm"]
@@ -93,7 +104,7 @@ def ask_notification(rec):
         log(f"ask {ask_id}: notification closed without an answer ({text or 'no output'})")
         return
     ok, err = notify(title, subtitle, rec.get("body", ""))
-    log(f"ask {ask_id}: no reply field available (osascript fallback {'ok' if ok else err}); answer via terminal or `ear.py answer`")
+    log(f"ask {ask_id}: no reply field available (plain notification {'ok' if ok else err}); answer via terminal or `ear.py answer`")
 
 
 def deliver(path):

@@ -171,6 +171,14 @@ def token():
     env = os.environ.get("EAR_DISCORD_TOKEN", "").strip()
     if env:
         return env
+    if sys.platform.startswith("linux"):
+        # libsecret (GNOME Keyring, KWallet): secret-tool store --label=... service sophia-discord-bot account sophia
+        try:
+            out = subprocess.run(["secret-tool", "lookup", "service", TOKEN_SERVICE, "account", TOKEN_ACCOUNT],
+                                 capture_output=True, text=True, timeout=15)
+            return out.stdout.strip() if out.returncode == 0 else ""
+        except Exception:
+            return ""
     try:
         out = subprocess.run(["/usr/bin/security", "find-generic-password", "-a", TOKEN_ACCOUNT,
                               "-s", TOKEN_SERVICE, "-w"], capture_output=True, text=True, timeout=15)

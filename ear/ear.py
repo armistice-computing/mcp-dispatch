@@ -56,6 +56,7 @@ Run:  python3 ear/ear.py daemon
       python3 ear/ear.py status
 """
 import fcntl
+import shutil
 import hashlib
 import hmac
 import json
@@ -798,13 +799,19 @@ def codex_rollout(thread):
     return hits[0] if hits else None
 
 
+# lsof is /usr/sbin/lsof on macOS and /usr/bin/lsof on Linux (where it may need
+# installing: pacman -S lsof, apt install lsof). Without it, liveness checks
+# answer "unknown", which callers treat as live.
+LSOF = shutil.which("lsof") or "/usr/sbin/lsof"
+
+
 def codex_thread_live(thread):
     """A running codex process has the rollout open (lsof); absent → sleeper."""
     path = codex_rollout(thread)
     if not path:
         return False
     try:
-        out = subprocess.run(["/usr/sbin/lsof", "-t", path], capture_output=True, text=True, timeout=10)
+        out = subprocess.run([LSOF, "-t", path], capture_output=True, text=True, timeout=10)
         return bool(out.stdout.strip())
     except Exception:
         return True  # unknown → assume live; never double-write a transcript
@@ -813,7 +820,7 @@ def codex_thread_live(thread):
 def _held_open(path):
     """Some process has `path` open (lsof). Unknown → True: never double-write."""
     try:
-        out = subprocess.run(["/usr/sbin/lsof", "-t", path], capture_output=True, text=True, timeout=10)
+        out = subprocess.run([LSOF, "-t", path], capture_output=True, text=True, timeout=10)
         return bool(out.stdout.strip())
     except Exception:
         return True
@@ -847,7 +854,7 @@ def _kimi_process_cwds():
         if len(parts) != 2 or not os.path.basename(parts[1].strip()).startswith("kimi"):
             continue
         try:
-            out = subprocess.run(["/usr/sbin/lsof", "-a", "-d", "cwd", "-p", parts[0], "-Fn"],
+            out = subprocess.run([LSOF, "-a", "-d", "cwd", "-p", parts[0], "-Fn"],
                                  capture_output=True, text=True, timeout=5).stdout
         except Exception:
             return None
