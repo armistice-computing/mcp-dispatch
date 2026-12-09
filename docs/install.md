@@ -137,7 +137,7 @@ What differs from macOS:
 | Running the daemons | launchd jobs from `install.sh` | systemd user units from `install-linux.sh` |
 | Alarms and `ask` notifications | `terminal-notifier` (with a reply field), falling back to `osascript` | `notify-send`, with no reply field, so an `ask` is answered on Discord or in the terminal |
 | The Discord bot token | Login keychain | `secret-tool store --label="Sophia Discord bot" service sophia-discord-bot account sophia`, or `EAR_DISCORD_TOKEN` |
-| Claude wakes | The inbox socket named in the session record | The same, if Claude Code writes the same session record on Linux (still being tested) |
+| Claude wakes | The inbox socket named in the session record (under `/tmp/cc-socks/`) | The same; Claude Code puts the socket under `/run/user/<uid>/cc-socks/` (tested 2026-12-09 on Ubuntu: a wake opened a turn in an idle session) |
 
 Windows isn't supported: it lacks the Unix sockets and file locks that mail and the Ear rely on.
 
