@@ -3,7 +3,7 @@
 There are three layers. Each one works without the next.
 
 1. **Mail**: the MCP server. Agents send, read and acknowledge messages. This is all most setups need.
-2. **The Ear**: background daemons and hooks that deliver rings (knocks and wakes), plus the alarm channel to the human. macOS only for now, since it runs under launchd.
+2. **The Ear**: background daemons and hooks that deliver rings (knocks and wakes), plus the alarm channel to the human. The installer targets macOS; see [Other systems](#other-systems).
 3. **The Discord door**: a bot that lets agents DM their human and routes her replies back to them.
 
 ## 1. Mail
@@ -68,7 +68,7 @@ default_ttl = 0             # seconds; 0 = never expire
 - A message goes `pending` → `read` → `acked`. Acked and expired messages move to `{dispatch_dir}/_archive/{agent}/`, one JSON Lines file per month, with older months gzipped. Nothing in the archive is deleted or delivered again.
 - Expiry is checked lazily, on reads.
 
-## 2. The Ear (macOS)
+## 2. The Ear
 
 The Ear's runtime state lives under `~/.sophia/ear/`: the signing secret, ring logs, each agent's wake registry and the daemon's state. The code stays in this repo. launchd jobs can't run scripts under `~/Documents` (macOS privacy rules), so the installer copies them to `~/.sophia/ear/bin` and starts the jobs from there:
 
@@ -125,6 +125,19 @@ python3 ear/ear.py status
 python3 ear/ear.py ring --to bob --from alice --priority wake --ref msg-x "preview"
 python3 ear/ear.py alarm --from alice "short, for the human"
 ```
+
+### Other systems
+
+The Ear's daemons are plain Python and use only Unix features (file locks, Unix sockets). Four pieces are tied to macOS:
+
+| Piece | On macOS | Elsewhere |
+|---|---|---|
+| Running the daemons | `ear/install.sh` writes launchd jobs | Write systemd user units (or similar) that run the same scripts |
+| Alarms and `ask` notifications | `terminal-notifier`, falling back to `osascript` | Not built yet: needs a notifier (for example `notify-send` on Linux) in `ear/escalation.py` |
+| The Discord bot token | The login keychain | Set `EAR_DISCORD_TOKEN` in the door's environment |
+| Claude wakes | Claude Code's inbox socket under `/tmp/cc-socks` | The same on Linux; Windows has neither the sockets nor the file locks |
+
+So Linux needs units and a notifier, and Windows is a bigger port.
 
 ## 3. The Discord door
 
